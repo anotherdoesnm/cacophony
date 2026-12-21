@@ -11,15 +11,22 @@ import type { EventBus } from "../events/bus.js";
 interface StoredSession extends SessionRecord {
   fid: string;
   token: string;
+  /** Hex serial of the certificate currently bound to this session. */
+  currentCertSerial: string | null;
+  /** PEM of the certificate currently bound to this session (for same-key renewal checks). */
+  currentCertPem: string | null;
 }
 
 /**
  * Session records + bearer tokens (HSAT stand-in).
  *
- * v0 ships a dev login (POST /.p2/dev/login) instead of a full OIDC issuer —
- * the real witnessed authorization code flow is milestone M1. Session records
- * already follow the spec's SessionRecord model, and sessions persist to JSON
- * between restarts.
+ * beta.15 §4.2.1: sessions start "pending" (sessionId and idCertSerial are
+ * null); the actor-chosen session ID from the first ID-CSR is bound to the
+ * record atomically with the consumption of the one-time initial ID-Cert
+ * allowance. Rejected ID-CSRs MUST NOT consume the allowance.
+ *
+ * v0 ships a dev login (POST /.p2/dev/login) instead of the full witnessed
+ * OIDC flow (§4.2.2.2) — the real flow is milestone M1.
  */
 export class SessionStore {
   private sessions = new Map<string, StoredSession>();
@@ -45,23 +52,25 @@ export class SessionStore {
 
   createSession(fid: string, clientHint?: string): { token: string; record: SessionRecord } {
     const now = Math.floor(Date.now() / 1000);
-    const sessionId = randomBytes(16).toString("hex");
     const token = randomBytes(32).toString("base64url");
     const stored: StoredSession = {
-      sessionId,
+      // Pending session: no session ID and no certificate serial until the
+      // initial ID-Cert is issued (beta.15 §4.2.1). The actor chooses the
+      // session ID in their ID-CSR; it is bound to the record atomically.
+      sessionId: null,
       fid,
       token,
-      // No ID-Cert has been issued for this session yet; issuing the initial
-      // one-time ID-Cert flips initialIdCertIssued (spec §4.2.1).
-      idCertSerial: 0,
+      idCertSerial: null,
       issuedAt: now,
       lastSeenAt: now,
-      clientHint,
+      clientHint: clientHint !== undefined && clientHint.length > 128 ? clientHint.slice(0, 128) : clientHint,
       initialIdCertIssued: false,
+      currentCertSerial: null,
+      currentCertPem: null,
     };
     this.sessions.set(token, stored);
     this.persist();
-    this.events.publish({ kind: "session.created", fid, sessionId });
+    this.events.publish({ kind: "session.created", fid, sessionId: "" });
     return { token, record: this.toRecord(stored) };
   }
 
@@ -73,12 +82,46 @@ export class SessionStore {
     return { fid: session.fid, session };
   }
 
-  markInitialIdCertIssued(token: string, serial: string): void {
+  /**
+   * Atomically consume the one-time initial ID-Cert allowance (beta.15 §4.2.1):
+   * bind the actor-chosen session ID (from the ID-CSR uniqueIdentifier) and the
+   * issued certificate to the record. Returns false if the allowance was
+   * already consumed.
+   */
+  bindInitialCert(token: string, sessionId: string, serialHex: string, certPem: string): boolean {
+    const session = this.sessions.get(token);
+    if (!session || session.initialIdCertIssued) return false;
+    session.initialIdCertIssued = true;
+    session.sessionId = sessionId;
+    session.currentCertSerial = serialHex;
+    session.currentCertPem = certPem;
+    session.idCertSerial = Number(BigInt(`0x${serialHex}`));
+    this.persist();
+    this.events.publish({ kind: "session.idcert.bound", fid: session.fid, sessionId, serial: serialHex });
+    return true;
+  }
+
+  /** Replace the currently bound certificate of this session (same-key renewal, beta.15 §6.1.3). */
+  rebindCert(token: string, serialHex: string, certPem: string): void {
     const session = this.sessions.get(token);
     if (!session) return;
-    session.initialIdCertIssued = true;
-    session.idCertSerial = Number(BigInt(`0x${serial}`) % 9007199254740991n);
+    session.currentCertSerial = serialHex;
+    session.currentCertPem = certPem;
+    session.idCertSerial = Number(BigInt(`0x${serialHex}`));
     this.persist();
+  }
+
+  /** Internal session view for renewal checks. */
+  getInternal(token: string): { fid: string; sessionId: string | null; currentCertSerial: string | null; currentCertPem: string | null; initialIdCertIssued: boolean } | null {
+    const session = this.sessions.get(token);
+    if (!session) return null;
+    return {
+      fid: session.fid,
+      sessionId: session.sessionId,
+      currentCertSerial: session.currentCertSerial,
+      currentCertPem: session.currentCertPem,
+      initialIdCertIssued: session.initialIdCertIssued,
+    };
   }
 
   listSessions(fid: string): SessionRecord[] {
@@ -109,7 +152,7 @@ export class SessionStore {
   }
 
   private toRecord(session: StoredSession): SessionRecord {
-    const { fid: _fid, token: _token, ...record } = session;
+    const { fid: _fid, token: _token, currentCertSerial: _cs, currentCertPem: _cp, ...record } = session;
     return record;
   }
 }

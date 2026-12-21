@@ -106,6 +106,13 @@ export function parseActorDn(
   if (!fid) return { ok: false, error: "missing uid (federation ID) RDN" };
   if (!localName) return { ok: false, error: "missing commonName (local name) RDN" };
   if (!sessionId) return { ok: false, error: "missing uniqueIdentifier (session id) RDN" };
+  // beta.15 §6.1.1.3: session IDs are IA5Strings of 1-32 characters.
+  if (sessionId.length < 1 || sessionId.length > 32 || !/^[\x00-\x7F]+$/.test(sessionId)) {
+    return {
+      ok: false,
+      error: "session id must be an IA5String of 1-32 characters (beta.15 §6.1.1.3)",
+    };
+  }
   if (domainLabels.length < 1 || domainLabels.length > 125) {
     return { ok: false, error: `expected 1..125 DC components, got ${domainLabels.length}` };
   }

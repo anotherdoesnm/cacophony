@@ -30,11 +30,19 @@ interface StoredIdentity {
 const IDENTITY_FILE = "identity.json";
 
 function newSerial(counter: number): string {
-  // 64 random bits (positive) + 32-bit counter in the low bits for uniqueness.
-  const random = new BigUint64Array(1);
+  // Random high bits + counter in the low bits for uniqueness. The result
+  // stays within Number.isSafeInteger (53 bits) so that SessionRecord
+  // idCertSerial and KeyTrial serialNumber can be exact JSON numbers.
+  const random = new Uint32Array(1);
   crypto.getRandomValues(random);
-  const serial = ((random[0]! >> 1n) << 32n) | BigInt(counter >>> 0);
+  const high = random[0]! & 0x1fffff; // 21 bits
+  const serial = (BigInt(high) << 32n) | BigInt(counter >>> 0);
   return serial.toString(16);
+}
+
+/** Decimal string of a hex serial — the form used in cacheSignature input (beta.15 §6.1.4). */
+export function serialDecimal(serialHex: string): string {
+  return BigInt(`0x${serialHex}`).toString(10);
 }
 
 /**

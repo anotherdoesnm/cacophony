@@ -12,9 +12,11 @@
  */
 
 export type CacophonyEvent =
-  | { kind: "session.created"; fid: string; sessionId: string }
-  | { kind: "session.revoked"; fid: string; sessionId: string }
+  | { kind: "session.created"; fid: string; sessionId: string | null }
+  | { kind: "session.idcert.bound"; fid: string; sessionId: string; serial: string }
+  | { kind: "session.revoked"; fid: string; sessionId: string | null }
   | { kind: "idcert.issued"; fid: string; serial: string; sessionId: string }
+  | { kind: "idcert.renewed"; fid: string; serial: string; sessionId: string }
   | { kind: "resource.created"; fid: string; rid: string; size: number }
   | { kind: "resource.modified"; fid: string; rid: string }
   | { kind: "resource.deleted"; fid: string; rid: string };

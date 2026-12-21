@@ -13,6 +13,8 @@ export interface IssuedCert {
   pem: string;
   serial: string;
   dn: ParsedActorDn;
+  /** DER-encoded SubjectPublicKeyInfo of the CSR key (for same-key renewal checks). */
+  spkiDer: Uint8Array;
 }
 
 export class CsrError extends Error {
@@ -147,6 +149,7 @@ export async function issueActorIdCert(
     throw new CsrError(`CSR subject is not a valid polyproto actor DN: ${dnResult.error}`);
   }
   const dn = dnResult.dn;
+  const spkiDer = contents.spkiDer;
 
   const now = new Date();
   const notBefore = new Date(now.getTime() - 5 * 60 * 1000);
@@ -183,5 +186,5 @@ export async function issueActorIdCert(
     ],
   });
 
-  return { pem: cert.toString("pem"), serial, dn };
+  return { pem: cert.toString("pem"), serial, dn, spkiDer };
 }

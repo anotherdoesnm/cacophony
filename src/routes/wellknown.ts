@@ -7,14 +7,21 @@ import type { CacophonyConfig } from "../config.js";
 
 /**
  * GET /.well-known/polyproto-core
- * Shape per polyproto.well_known-v1.0.yaml: { api, oidc_issuer }.
+ *
+ * Shape per the beta.15 prose (§3.1):
+ *   { "api": "[actual domain]/.p2/core/", "oidc_discovery": "[OP config doc URL]" }
+ *
+ * Note: the beta.13-era OpenAPI well_known snapshot calls the second field
+ * `oidc_issuer`; the beta.15 prose renamed it to `oidc_discovery` and defines
+ * it as the URL of the IdP's OpenID Provider configuration document. We follow
+ * the prose.
  */
 export function wellKnownRoute(config: CacophonyConfig): Hono {
   const route = new Hono();
   route.get("/.well-known/polyproto-core", (c) => {
     return c.json({
-      api: `http://127.0.0.1:${config.server.port}/.p2/core/`,
-      oidc_issuer: config.server.oidc_issuer,
+      api: `${config.server.public_base_url}/.p2/core/`,
+      oidc_discovery: config.server.oidc_discovery,
     });
   });
   return route;

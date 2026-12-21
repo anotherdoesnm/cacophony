@@ -7,7 +7,7 @@ import type { SessionStore } from "./store.js";
 
 export interface AuthContext {
   fid: string;
-  sessionId: string;
+  sessionId: string | null;
   token: string;
 }
 

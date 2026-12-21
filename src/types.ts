@@ -22,29 +22,37 @@ export interface ResourceInformation {
   access: ResourceAccessProperties;
 }
 
-/** models.SessionRecord */
+/** models.SessionRecord. `sessionId`/`idCertSerial` are null while the session is pending initial ID-Cert creation (beta.15 §4.2.1). */
 export interface SessionRecord {
-  sessionId: string;
-  idCertSerial: number;
+  sessionId: string | null;
+  idCertSerial: number | null;
   issuedAt: number;
   lastSeenAt: number;
   clientHint?: string;
   initialIdCertIssued: boolean;
 }
 
-/** models.CacheableIDCert */
+/** models.CacheableIDCert. Timestamps are JSON strings of u64 per the beta.15 prose table and the SDK's u64_json_string serde helper. */
 export interface CacheableIDCert {
   idCertPem: string;
-  invalidatedAt?: number;
-  cacheNotValidBefore: number;
-  cacheNotValidAfter: number;
+  invalidatedAt?: string;
+  cacheNotValidBefore: string;
+  cacheNotValidAfter: string;
   /** 128 hex characters (64-byte Ed25519 signature, hex-encoded). */
   cacheSignature: string;
 }
 
-/** FID pattern from the OpenAPI FederationID schema. */
+/** FID pattern from the OpenAPI FederationID schema (spec §5). */
 export const FID_PATTERN =
   /^[a-z0-9._%+-]{1,160}@[a-z0-9-]+(\.[a-z0-9-]+)*(:[0-9]{1,5})?$/;
+
+/**
+ * Session ID (spec §6.1.1.3): an ASN.1 IA5String of 1-32 characters chosen by
+ * the actor. IA5String means every code point is ASCII (<= 0x7F).
+ */
+export function isValidSessionId(sessionId: string): boolean {
+  return sessionId.length >= 1 && sessionId.length <= 32 && /^[\x00-\x7F]+$/.test(sessionId);
+}
 
 /** Parse an FID into its parts. Returns null if malformed. */
 export function parseFid(fid: string): {

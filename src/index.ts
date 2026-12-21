@@ -22,7 +22,11 @@ async function main(): Promise<void> {
 
   const identity = await ensureServerIdentity(dataDir, config.server.domain);
   const sessions = new SessionStore(dataDir, events);
-  const actorCerts = new Map<string, Array<{ pem: string; serial: string; invalidatedAt?: number }>>();
+  const actorCerts = new Map<
+    string,
+    Array<{ pem: string; serial: string; sessionId: string; invalidatedAt?: number }>
+  >();
+  const keyTrials = new Map<string, { trial: string; expires: number; completions: unknown[] }>();
   const rawr = new RawrStore(
     dataDir,
     { quotaBytes: config.rawr.quota_bytes, maxRidChars: config.rawr.max_rid_chars },
@@ -34,16 +38,16 @@ async function main(): Promise<void> {
   app.get("/", (c) =>
     c.json({
       name: "cacophony",
-      version: "0.1.0",
+      version: "0.2.0",
       well_known: "/.well-known/polyproto-core",
-      core_api: `${CORE_BASE}`,
+      core_api: `${config.server.public_base_url}/.p2/core/`,
     }),
   );
 
   app.route("/", wellKnownRoute(config));
-  app.route("/", coreRoute(config, identity, sessions, events, actorCerts));
+  app.route("/", coreRoute(config, identity, sessions, events, actorCerts, keyTrials));
   if (config.rawr.enabled) {
-    app.route("/", rawrRoute(rawr, sessions, events));
+    app.route("/", rawrRoute(rawr, sessions, events, config.server.domain));
   }
 
   app.notFound((c) => c.json({ error: "not found" }, 404));
@@ -61,8 +65,6 @@ async function main(): Promise<void> {
   const port = typeof address === "object" && address ? address.port : config.server.port;
   console.log(`CACOPHONY_READY port=${port} domain=${config.server.domain}`);
 }
-
-const CORE_BASE = "/.p2/core/v1";
 main().catch((error) => {
   console.error("fatal:", error);
   process.exit(1);

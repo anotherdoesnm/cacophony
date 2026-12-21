@@ -23,6 +23,8 @@ interface ResourceMeta {
   ownerFid: string;
   createdAt: number;
   access: ResourceAccessProperties;
+  /** Content-Type of the upload body, echoed on download. */
+  contentType?: string;
 }
 
 export class RawrError extends Error {
@@ -109,18 +111,24 @@ export class RawrStore {
     contentLength: string | undefined,
     access: ResourceAccessProperties,
     fid: string,
+    contentType?: string,
   ): void {
     this.validateRid(rid);
-    if (this.resources.has(rid)) {
-      throw new RawrError("DUPLICATE_RID", 409, { reason: "DUPLICATE_RID" });
+    const existing = this.resources.get(rid);
+    if (existing) {
+      if (existing.ownerFid !== fid) {
+        // Ambiguous on purpose: never reveal other actors' resource IDs.
+        throw new RawrError("RESOURCE_NOT_FOUND_OR_FORBIDDEN", 404);
+      }
+      throw new RawrError("DUPLICATE_RID", 409);
     }
     if (contentLength === undefined || contentLength === "") {
-      throw new RawrError("LENGTH_REQUIRED", 411, { reason: "LENGTH_REQUIRED" });
+      throw new RawrError("LENGTH_REQUIRED", 411);
     }
     const declared = Number(contentLength);
     if (!Number.isFinite(declared) || declared !== body.length) {
-      // Honest length declaration is part of the spec's RawR upload contract.
-      throw new RawrError("LENGTH_REQUIRED", 411, { reason: "LENGTH_REQUIRED" });
+      // Honest length declaration is part of the RawR upload contract.
+      throw new RawrError("declared Content-Length does not match the request body", 400);
     }
     const used = this.usedBytes(fid);
     if (used + body.length > this.config.quotaBytes) {
@@ -145,6 +153,7 @@ export class RawrStore {
       ownerFid: fid,
       createdAt: Math.floor(Date.now() / 1000),
       access,
+      ...(contentType ? { contentType } : {}),
     };
     this.resources.set(rid, meta);
     this.persist();
@@ -198,13 +207,33 @@ export class RawrStore {
     return { resourceId: meta.rid, size: meta.size, access: meta.access };
   }
 
-  list(fid: string, limit: number): ResourceInformation[] {
-    const items: ResourceInformation[] = [];
+  list(
+    fid: string,
+    limit: number,
+    sort?: "SizeAsc" | "SizeDesc" | "NewestFirst" | "OldestFirst",
+  ): ResourceInformation[] {
+    const items: Array<{ info: ResourceInformation; size: number; createdAt: number }> = [];
     for (const meta of this.resources.values()) {
       if (meta.ownerFid !== fid) continue;
-      items.push({ resourceId: meta.rid, size: meta.size, access: meta.access });
+      items.push({ info: { resourceId: meta.rid, size: meta.size, access: meta.access }, size: meta.size, createdAt: meta.createdAt });
     }
-    return items.slice(0, Math.max(0, limit));
+    switch (sort) {
+      case "SizeAsc":
+        items.sort((a, b) => a.size - b.size);
+        break;
+      case "SizeDesc":
+        items.sort((a, b) => b.size - a.size);
+        break;
+      case "NewestFirst":
+        items.sort((a, b) => b.createdAt - a.createdAt);
+        break;
+      case "OldestFirst":
+        items.sort((a, b) => a.createdAt - b.createdAt);
+        break;
+      default:
+        break;
+    }
+    return items.slice(0, Math.max(0, limit)).map((entry) => entry.info);
   }
 
   modify(rid: string, fid: string, access: ResourceAccessProperties): void {

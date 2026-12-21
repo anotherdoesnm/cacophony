@@ -13,14 +13,19 @@ export interface CacophonyConfig {
     data_dir: string;
     mail: string;
     admin_fid?: string;
-    oidc_issuer: string;
+    /** Public origin clients use to reach this server ("actual domain name", spec §3.1). */
+    public_base_url: string;
+    /** URL of the OIDC Provider configuration document (well-known `oidc_discovery`, spec §3.1). */
+    oidc_discovery: string;
   };
   identity: {
+    /** beta.15 §6.1.3: actor ID-Cert lifetime SHOULD be max 60 days. */
     cert_validity_days: number;
   };
   rawr: {
     enabled: boolean;
     quota_bytes: number;
+    /** Reported as `charLimit` in RID_TOO_LONG responses (uint8). */
     max_rid_chars: number;
   };
 }
@@ -32,15 +37,16 @@ const DEFAULTS: CacophonyConfig = {
     data_dir: "./data",
     mail: "admin@cacophony.test",
     admin_fid: undefined,
-    oidc_issuer: "",
+    public_base_url: "",
+    oidc_discovery: "",
   },
   identity: {
-    cert_validity_days: 365,
+    cert_validity_days: 60,
   },
   rawr: {
     enabled: true,
     quota_bytes: 1024 * 1024 * 1024,
-    max_rid_chars: 64,
+    max_rid_chars: 128,
   },
 };
 
@@ -98,9 +104,14 @@ export function loadConfig(configPath?: string): CacophonyConfig {
     config.server.domain = process.env["CACOPHONY_DOMAIN"];
   }
 
-  if (!config.server.oidc_issuer) {
-    // v0: no built-in IdP yet; point the advertised issuer at the dev login page.
-    config.server.oidc_issuer = `http://127.0.0.1:${config.server.port}/dev`;
+  if (!config.server.public_base_url) {
+    // Dev default: the "actual domain name" is localhost.
+    config.server.public_base_url = `http://127.0.0.1:${config.server.port}`;
+  }
+  if (!config.server.oidc_discovery) {
+    // v0: no built-in IdP yet; advertise the dev issuer's discovery document.
+    // The witnessed OIDC flow (§4.2.2.2) replaces this in M1.
+    config.server.oidc_discovery = `${config.server.public_base_url}/.p2/dev/oidc-discovery`;
   }
 
   return config;
