@@ -14,36 +14,41 @@ implementation status table; josata targets the same spec).
 The name: polyphony is many voices agreeing; cacophony is your own noise in
 the mix. Your home, your rules, your noise.
 
-> **Status: v0 skeleton, milestone M0 done.** Single-user oriented, not
-> audited, spec is a beta and will change. Do not feed it your production
-> identity yet.
+> **Status: v0.2.0, milestone M0+conformance audit done.** Single-user
+> oriented, not audited, spec is a beta and will change. Do not feed it your
+> production identity yet.
 
 ## What works (and what does not)
 
-Snapshot against [polyproto-core v1.0-beta.13 OpenAPI](https://codeberg.org/polyphony/typespec-openapi)
-(built from `polyproto/core`), mirroring the honest-table style sonata uses:
+Target: **polyproto-core v1.0-beta.15** (final state, prose of 2026-11-06),
+cross-checked against the polyproto-sdk reference implementation and the
+beta.15-era OpenAPI snapshot. The full requirement-by-requirement audit lives
+in [docs/conformance.md](docs/conformance.md); this table is the short form:
 
 | Area | Feature | Status |
 | --- | --- | --- |
-| Discovery | `GET /.well-known/polyproto-core` (`api` + `oidc_issuer`) | ✓ |
-| Discovery | `GET /.p2/core/v1/capabilities` (core entry) | ✓ |
+| Discovery | `GET /.well-known/polyproto-core` (`api` + `oidc_discovery`, beta.15 §3.1 field names) | ✓ |
+| Discovery | `GET /.p2/core/v1/capabilities` (core entry, semver version) | ✓ |
 | Discovery | `GET /.p2/core/v1/contact` | ✓ |
-| Certificates | Server identity: Ed25519 root key + self-signed server ID-Cert, persisted | ✓ |
-| Certificates | `POST /idcert` — actor ID-Cert from PKCS#10 CSR (signature verified, pDN validated: uid = FID, CN = localpart, DC = domain labels, uniqueIdentifier = session id; capabilities assigned by server) | ✓ |
-| Certificates | `GET /idcert/server`, `GET /idcert/actor/{fid}` as `CacheableIDCert` | ✓ (cache canonicalization is v0-approximate, TODO §6.4.1) |
-| Certificates | Renewal (`PUT /idcert`), revocation, key rotation | ✗ |
-| Sessions | Session records per spec `SessionRecord` model, `initialIdCertIssued` bookkeeping | ✓ |
+| Certificates | Server identity: Ed25519 root key + self-signed server ID-Cert (CA=true, pathlen=0, keyCertSign, critical), persisted | ✓ |
+| Certificates | `POST /idcert` and `POST /idcert/generate` (beta.15 §4.2.2.2 spelling) — actor ID-Cert from PKCS#10 CSR; pDN validated (uid = FID, CN = localpart, DC = domain, uniqueIdentifier = session id); session ids validated (IA5, 1-32, unique per actor) | ✓ |
+| Certificates | One initial ID-Cert per HSAT; second issuance = sensitive action → 401 `sensitive_action_required` challenge (§4.3.1); `X-P2-Sensitive-Solution` proofs rejected 403 until the IdP lands [M1] | ✓ |
+| Certificates | Renewal `PUT /idcert` — same session id + same keying material enforced, superseded certs get `invalidatedAt` (§6.1.3) | ✓ |
+| Certificates | `GET /idcert/server`, `GET /idcert/actor/{fid}` as `CacheableIDCert` with spec-exact `cacheSignature` (Ed25519 over `"{serial} {nvb} {nva}[ {inv}]"`, decimal serial, hex) and u64-as-string timestamps (§6.1.4) | ✓ |
+| Certificates | Cert lifetime default 60 days (§6.1.3 SHOULD) | ✓ |
+| Sessions | Pending session records: `sessionId`/`idCertSerial` null until first cert binds them from the CSR (§4.2.1); rejected CSRs do not consume the allowance | ✓ |
 | Sessions | `GET /sessions`, `DELETE /session`, `DELETE /session/{sessionId}` | ✓ |
-| Sessions | **Dev login** `POST /.p2/dev/login` (bearer HSAT stand-in) | ✓ (not in spec — replaced by OIDC in M1) |
-| Sessions | OIDC witnessed authorization code flow (real IdP) | ✗ (M1) |
-| Sessions | Foreign-server auth (key trials `GET/POST /session/auth`), SCIM, device grant, bots | ✗ |
-| RawR | `POST /resource/{rid}` — upload, client-chosen RID (≤ 64 chars), required Content-Length, quota, dedup by sha-256 | ✓ |
-| RawR | `GET /resource/{rid}` — anonymous read of public resources; ambiguous 404 for private | ✓ |
-| RawR | `PUT /resource/{rid}` (ACL modify), `DELETE /resource/{rid}`, `GET /resource/{rid}/info/`, `GET /resource/resources`, `GET /resource/usage` | ✓ (`sort`/`previews` ignored) |
-| RawR | ACL semantics: public / private / allowlist / denylist (FIDs and bare instance domains) | ✓ |
-| RawR | Redirects on root change (308), preview generation | ✗ |
+| Sessions | Key trials: `GET /session/auth` issues JCS challenge strings (§4.4), transparency registry `GET /keytrial/{fid}` | ✓ |
+| Sessions | `POST /session/auth` completion for foreign actors | ✗ (501 until outbound s2s, M2) |
+| Sessions | **Dev login** `POST /.p2/dev/login` (bearer HSAT stand-in) | ✓ (not in spec — replaced by witnessed OIDC in M1) |
+| Sessions | OIDC witnessed authorization code flow, SCIM, device grant, bots | ✗ (M1/M2/M3) |
+| RawR | `POST /resource/{rid}` — upload, client-chosen RID (charLimit configurable, 414 `RID_TOO_LONG`), required Content-Length (411), quota (413 `TOO_LARGE` + `remainingStorageBytes`), dedup by sha-256, `UPLOAD_FORBIDDEN` for foreign FIDs | ✓ |
+| RawR | `GET /resource/{rid}` — anonymous read of public resources; ambiguous 404 for private (read/info/upload-to-foreign-RID/delete all leak nothing) | ✓ |
+| RawR | `PUT /resource/{rid}` (ACL modify), `DELETE`, `GET /resource/{rid}/info/`, `GET /resource/resources` (`limit` default 50, `sort` SizeAsc/SizeDesc/NewestFirst/OldestFirst), `GET /resource/usage` | ✓ (previews not generated) |
+| RawR | ACL semantics: public / private / allowlist / denylist (FIDs and bare instance domains, deny beats allow, fail closed) | ✓ |
+| RawR | Prose resource URI `/.p2/core/resource/<rid>` (no version segment) mounted alongside the OpenAPI paths | ✓ |
 | Gateway | WebSocket/MQTT realtime events | ✗ (in-memory event bus seam provided) |
-| Federation | s2s auth, foreign FID resolution, migration/export | ✗ |
+| Federation | s2s key trial verification, migration/export (§7.1-§7.3.2), services, abuse | ✗ (M2/M3) |
 
 Cryptography: Ed25519 via Node WebCrypto; CSR parsing via pkijs; certificate
 generation via `@peculiar/x509`. The pDN profile follows
@@ -68,7 +73,7 @@ provides today.
 npm install
 cp cacophony.example.toml cacophony.toml   # edit domain/port/mail
 npm run dev                                # serves http://127.0.0.1:8477
-npm run smoke                              # 29-check end-to-end test
+npm run smoke                              # 46-check end-to-end beta.15 conformance test
 ```
 
 Try it by hand:
@@ -109,32 +114,36 @@ stays content-addressed.
 
 ## Roadmap
 
-- **M1**: real OIDC issuer (witnessed authorization code flow), HSAT/RSAT,
-  sensitive-action challenge flow; drop the dev login.
-- **M2**: key trials (foreign server auth), RawR redirects (308), previews,
-  renewal/revocation; SQLite metadata.
+- **M1**: real OIDC issuer (witnessed authorization code flow, PKCE S256),
+  HSAT issuance after witnessing the exchange, sensitive-action ID token
+  validation (`X-P2-Sensitive-Solution`), drop the dev login.
+- **M2**: outbound s2s cert fetching + `POST /session/auth` completion,
+  SCIM provisioning, device authorization grant, SQLite metadata.
 - **M3**: gateway events over the event-bus seam (MQTT upstream proposal
-  pending — see polyphony discussions), federation-lite (foreign FID resolve).
+  pending — see polyphony discussions), RawR redirects (308), previews,
+  export/import (§7.3.2), migration redirects.
 - **Conformance**: run [stimmgabel](https://codeberg.org/polyphony/stimmgabel)
-  against issued certs/signatures; align cache-signature canonicalization
-  with spec §6.4.1; DC encoding already IA5String.
+  against issued certs/signatures; re-audit on every spec bump (the published
+  docs are already at beta.16 — session ids switch IA5String → PrintableString,
+  "persona" → "profile"; tracked for the next audit).
 
-## Design notes / known limitations (v0)
+## Design notes / known limitations (v0.2.0)
 
 - **Dev login is not authentication.** It exists so the rest of the slice is
-  testable before the IdP lands. Bearer tokens are opaque 32-byte randoms.
-- **Cache signature canonicalization is approximate**: `cacophony-cache-v1 | sha256(idCertPem) | cacheNotValidBefore | cacheNotValidAfter`, hex-encoded
-  Ed25519. The spec's exact canonicalization is TODO.
+  testable before the IdP lands. Bearer tokens are opaque 32-byte randoms;
+  every HSAT authorizes exactly one initial ID-Cert.
 - **Server private key is stored unencrypted** (JWK, 0600). Fine for a
   skeleton on your own box; fix before multi-user.
-- **Certificate serials** are 64 random bits + 32-bit counter, unique per
-  server; revocation list does not exist yet.
+- **Certificate serials** are random-but-safe-integer (53 bits) + counter —
+  small enough for exact JSON numbers in `SessionRecord.idCertSerial`, unique
+  per server. Revocation list does not exist yet (supersession via
+  `invalidatedAt` works).
 - **RawR**: neither public nor private defaults to *private* (fail closed).
-  `Content-Length` must match the body (411 otherwise). RID charset is
-  conservative `[A-Za-z0-9._~@:+-]`.
-- Spec churn: built against v1.0-beta.13 OpenAPI (newest published); the spec
-  is at v1.0-beta.15. Route shapes are isolated in `src/routes/` to absorb
-  changes.
+  `Content-Length` must match the body (400 on mismatch, 411 when absent).
+  RID charset is conservative `[A-Za-z0-9._~@:+-]`.
+- **Spec drift**: where the beta.15 prose, the beta.13-era OpenAPI snapshot
+  and the SDK disagree, we follow prose > SDK > OpenAPI and document each
+  decision in [docs/conformance.md](docs/conformance.md).
 
 ## License
 
