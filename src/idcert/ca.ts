@@ -1,0 +1,117 @@
+// SPDX-FileCopyrightText: 2026 Cacophony contributors
+//
+// SPDX-License-Identifier: MPL-2.0
+
+import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync } from "node:fs";
+import { join } from "node:path";
+import * as x509 from "@peculiar/x509";
+import { homeServerDn } from "./dn.js";
+
+export interface ServerIdentity {
+  privateKey: CryptoKey;
+  publicKey: CryptoKey;
+  /** Self-signed server ID-Cert, PEM. Acts as the domain CA for actors. */
+  certPem: string;
+  /** Serial number (hex, no leading zeros) of the server ID-Cert. */
+  certSerial: string;
+  /** Monotonic serial counter for issued certificates. */
+  nextSerial: () => string;
+}
+
+interface StoredIdentity {
+  privateKeyJwk: JsonWebKey;
+  publicKeyJwk: JsonWebKey;
+  certPem: string;
+  certSerial: string;
+  serialCounter: number;
+  createdAt: number;
+}
+
+const IDENTITY_FILE = "identity.json";
+
+function newSerial(counter: number): string {
+  // 64 random bits (positive) + 32-bit counter in the low bits for uniqueness.
+  const random = new BigUint64Array(1);
+  crypto.getRandomValues(random);
+  const serial = ((random[0]! >> 1n) << 32n) | BigInt(counter >>> 0);
+  return serial.toString(16);
+}
+
+/**
+ * Load the server identity from disk or create it on first boot.
+ *
+ * v0 stores the private key as an unencrypted JWK with 0600 permissions.
+ * TODO (later milestone): encrypted-at-rest key material and support for
+ * externally provided keys, so the CA key can live outside the data dir.
+ */
+export async function ensureServerIdentity(dataDir: string, domain: string): Promise<ServerIdentity> {
+  mkdirSync(dataDir, { recursive: true });
+  const path = join(dataDir, IDENTITY_FILE);
+
+  let stored: StoredIdentity;
+  if (existsSync(path)) {
+    stored = JSON.parse(readFileSync(path, "utf-8")) as StoredIdentity;
+  } else {
+    const keys = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
+      "sign",
+      "verify",
+    ])) as CryptoKeyPair;
+    const serial = newSerial(1);
+    const now = new Date();
+    const notAfter = new Date(now.getTime() + 10 * 365 * 24 * 3600 * 1000);
+    const cert = await x509.X509CertificateGenerator.createSelfSigned({
+      keys,
+      serialNumber: serial,
+      name: new x509.Name(homeServerDn(domain)),
+      notBefore: new Date(now.getTime() - 5 * 60 * 1000),
+      notAfter,
+      extensions: [
+        new x509.BasicConstraintsExtension(true, 0, true),
+        new x509.KeyUsagesExtension(
+          x509.KeyUsageFlags.keyCertSign | x509.KeyUsageFlags.digitalSignature,
+          true,
+        ),
+      ],
+    });
+    stored = {
+      privateKeyJwk: await crypto.subtle.exportKey("jwk", keys.privateKey),
+      publicKeyJwk: await crypto.subtle.exportKey("jwk", keys.publicKey),
+      certPem: cert.toString("pem"),
+      certSerial: serial,
+      serialCounter: 1,
+      createdAt: Date.now(),
+    };
+    writeFileSync(path, JSON.stringify(stored, null, 2));
+    chmodSync(path, 0o600);
+    console.log(`[identity] generated new server identity for ${domain} (serial ${serial})`);
+  }
+
+  const privateKey = await crypto.subtle.importKey("jwk", stored.privateKeyJwk, { name: "Ed25519" }, true, [
+    "sign",
+  ]);
+  const publicKey = await crypto.subtle.importKey("jwk", stored.publicKeyJwk, { name: "Ed25519" }, true, [
+    "verify",
+  ]);
+
+  return {
+    privateKey,
+    publicKey,
+    certPem: stored.certPem,
+    certSerial: stored.certSerial,
+    nextSerial: () => {
+      stored.serialCounter += 1;
+      return newSerial(stored.serialCounter);
+    },
+  };
+}
+
+export async function signBytes(privateKey: CryptoKey, data: Uint8Array): Promise<Uint8Array> {
+  const signature = await crypto.subtle.sign("Ed25519", privateKey, data as BufferSource);
+  return new Uint8Array(signature);
+}
+
+export function toHex(bytes: Uint8Array): string {
+  return Array.from(bytes)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}

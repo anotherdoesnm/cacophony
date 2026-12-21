@@ -1,0 +1,34 @@
+<!--
+SPDX-FileCopyrightText: 2026 Cacophony contributors
+
+SPDX-License-Identifier: MPL-2.0
+-->
+
+# cacophony.example.toml — copy to cacophony.toml and edit.
+# The server also reads CACOPHONY_* environment variables as overrides:
+#   CACOPHONY_PORT, CACOPHONY_DATA, CACOPHONY_DOMAIN
+
+[server]
+# The domain part of every FID hosted here (helena@<domain>).
+domain = "cacophony.test"
+port = 8477
+# Where keys, blobs and metadata live. Keep this backed up and private.
+data_dir = "./data"
+# Required contact information (GET /.p2/core/v1/contact).
+mail = "admin@cacophony.test"
+# Optional admin actor FID advertised via /contact.
+admin_fid = "helena@cacophony.test"
+# OIDC issuer URL advertised via /.well-known/polyproto-core.
+# v0 has no built-in IdP yet (see README), so this points at the dev login page.
+oidc_issuer = "http://127.0.0.1:8477/dev"
+
+[identity]
+# Lifetime of issued ID-Certs, in days.
+cert_validity_days = 365
+
+[rawr]
+enabled = true
+# Total storage quota per actor, in bytes (1 GiB here).
+quota_bytes = 1073741824
+# Spec: RID length is capped (414 RID_TOO_LONG, charLimit). Default from OpenAPI: 64.
+max_rid_chars = 64

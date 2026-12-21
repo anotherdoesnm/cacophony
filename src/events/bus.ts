@@ -1,0 +1,41 @@
+// SPDX-FileCopyrightText: 2026 Cacophony contributors
+//
+// SPDX-License-Identifier: MPL-2.0
+
+/**
+ * In-memory event bus. This is the seam for the future realtime gateway
+ * (Flori plans an MQTT-based gateway upstream); until then, subscribers can
+ * only be in-process consumers. Everything the gateway would broadcast —
+ * session creation/revocation, ID-Cert issuance, resource changes — is
+ * published here, so attaching a transport later should not require
+ * rewriting business logic.
+ */
+
+export type CacophonyEvent =
+  | { kind: "session.created"; fid: string; sessionId: string }
+  | { kind: "session.revoked"; fid: string; sessionId: string }
+  | { kind: "idcert.issued"; fid: string; serial: string; sessionId: string }
+  | { kind: "resource.created"; fid: string; rid: string; size: number }
+  | { kind: "resource.modified"; fid: string; rid: string }
+  | { kind: "resource.deleted"; fid: string; rid: string };
+
+type Listener = (event: CacophonyEvent) => void;
+
+export class EventBus {
+  private listeners = new Set<Listener>();
+
+  subscribe(listener: Listener): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  publish(event: CacophonyEvent): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch (error) {
+        console.error("[events] listener failed:", error);
+      }
+    }
+  }
+}
