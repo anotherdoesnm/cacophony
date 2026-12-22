@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+import { isValidSessionId } from "../types.js";
+
 /**
  * polyproto Distinguished Name (pDN) handling.
  *
@@ -106,11 +108,12 @@ export function parseActorDn(
   if (!fid) return { ok: false, error: "missing uid (federation ID) RDN" };
   if (!localName) return { ok: false, error: "missing commonName (local name) RDN" };
   if (!sessionId) return { ok: false, error: "missing uniqueIdentifier (session id) RDN" };
-  // beta.15 §6.1.1.3: session IDs are IA5Strings of 1-32 characters.
-  if (sessionId.length < 1 || sessionId.length > 32 || !/^[\x00-\x7F]+$/.test(sessionId)) {
+  // beta.16 §3.2: session IDs are PrintableStrings of 1–256 characters,
+  // without whitespace, compared case-insensitively.
+  if (!isValidSessionId(sessionId)) {
     return {
       ok: false,
-      error: "session id must be an IA5String of 1-32 characters (beta.15 §6.1.1.3)",
+      error: "session id must be a PrintableString of 1-256 characters without whitespace (spec §3.2)",
     };
   }
   if (domainLabels.length < 1 || domainLabels.length > 125) {

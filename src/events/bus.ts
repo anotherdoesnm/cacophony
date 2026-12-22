@@ -19,7 +19,11 @@ export type CacophonyEvent =
   | { kind: "idcert.renewed"; fid: string; serial: string; sessionId: string }
   | { kind: "resource.created"; fid: string; rid: string; size: number }
   | { kind: "resource.modified"; fid: string; rid: string }
-  | { kind: "resource.deleted"; fid: string; rid: string };
+  | { kind: "resource.deleted"; fid: string; rid: string }
+  | { kind: "auth.login.succeeded"; fid: string }
+  | { kind: "auth.login.failed"; fid: string }
+  | { kind: "auth.logout"; fid: string }
+  | { kind: "oidc.code.exchanged"; fid: string; clientId: string };
 
 type Listener = (event: CacophonyEvent) => void;
 

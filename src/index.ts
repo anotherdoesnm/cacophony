@@ -13,6 +13,12 @@ import { EventBus } from "./events/bus.js";
 import { wellKnownRoute } from "./routes/wellknown.js";
 import { coreRoute } from "./routes/core.js";
 import { rawrRoute } from "./routes/rawr.js";
+import { devLoginRoute } from "./routes/devlogin.js";
+import { UserStore, bootstrapAdmin } from "./auth/accounts.js";
+import { WebSessionStore, LoginRateLimiter } from "./auth/websessions.js";
+import { ensureOidcKey } from "./oidc/keys.js";
+import { oidcProvider } from "./oidc/provider.js";
+import { SensitiveNonceStore, makeSensitiveValidator } from "./oidc/sensitive.js";
 import { resolve } from "node:path";
 
 async function main(): Promise<void> {
@@ -33,21 +39,51 @@ async function main(): Promise<void> {
     events,
   );
 
+  // --- M1: embedded OIDC provider + accounts + browser sessions -----------
+  const users = new UserStore(dataDir);
+  await bootstrapAdmin(
+    users,
+    config.auth.bootstrap_admin_username,
+    config.auth.bootstrap_admin_password,
+    config.server.domain,
+  );
+  const webSessions = new WebSessionStore(dataDir, config.auth.web_session_ttl_s);
+  const limiter = new LoginRateLimiter(config.auth.login_rate_limit_max, config.auth.login_rate_limit_window_s);
+  const oidcKey = await ensureOidcKey(dataDir);
+  const sensitiveNonces = new SensitiveNonceStore(dataDir, config.auth.challenge_ttl_s);
+  const sensitive = {
+    issueChallenge: (fid: string, hsat: string) => ({
+      nonce: sensitiveNonces.issue(fid, hsat),
+      max_auth_age: config.auth.max_auth_age_s,
+    }),
+    validate: makeSensitiveValidator(config, oidcKey, sensitiveNonces),
+  };
+
   const app = new Hono({ strict: false });
 
   app.get("/", (c) =>
     c.json({
       name: "cacophony",
-      version: "0.2.0",
+      version: "0.3.0",
       well_known: "/.well-known/polyproto-core",
       core_api: `${config.server.public_base_url}/.p2/core/`,
+      oidc_discovery: "/.well-known/openid-configuration",
     }),
   );
 
+  // The embedded OIDC provider: /.well-known/openid-configuration, /jwks.json,
+  // /authorize, /login, /authorize/consent, /token, /userinfo, /logout.
+  app.route("/", oidcProvider({ config, users, webSessions, sessions, events, key: oidcKey, limiter }));
+
   app.route("/", wellKnownRoute(config));
-  app.route("/", coreRoute(config, identity, sessions, events, actorCerts, keyTrials));
+  app.route("/", coreRoute(config, identity, sessions, events, actorCerts, keyTrials, sensitive));
   if (config.rawr.enabled) {
     app.route("/", rawrRoute(rawr, sessions, events, config.server.domain));
+  }
+  // Dev login is a testing backdoor — mounted only when explicitly enabled.
+  if (config.auth.dev_login) {
+    console.warn("[auth] dev login is ENABLED (CACOPHONY_DEV_LOGIN) — never expose this to the internet");
+    app.route("/", devLoginRoute(config, sessions));
   }
 
   app.notFound((c) => c.json({ error: "not found" }, 404));
@@ -56,14 +92,21 @@ async function main(): Promise<void> {
     return c.json({ error: "internal server error" }, 500);
   });
 
-  const server = serve({ fetch: app.fetch, port: config.server.port, hostname: "127.0.0.1" });
+  const server = serve({
+    fetch: app.fetch,
+    port: config.server.port,
+    // Bind address from config/env (CACOPHONY_HOST); containers need 0.0.0.0.
+    hostname: config.server.host,
+  });
   await new Promise<void>((resolvePromise) => {
     if (server.listening) resolvePromise();
     else server.on("listening", () => resolvePromise());
   });
   const address = server.address();
   const port = typeof address === "object" && address ? address.port : config.server.port;
-  console.log(`CACOPHONY_READY port=${port} domain=${config.server.domain}`);
+  console.log(
+    `CACOPHONY_READY port=${port} host=${config.server.host} domain=${config.server.domain} issuer=${config.oidc.issuer}`,
+  );
 }
 main().catch((error) => {
   console.error("fatal:", error);

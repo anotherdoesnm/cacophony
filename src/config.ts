@@ -9,18 +9,50 @@ import { parse } from "smol-toml";
 export interface CacophonyConfig {
   server: {
     domain: string;
+    /** Bind address. Use 0.0.0.0 to listen on all interfaces (containers!). */
+    host: string;
     port: number;
     data_dir: string;
     mail: string;
     admin_fid?: string;
-    /** Public origin clients use to reach this server ("actual domain name", spec §3.1). */
+    /** Public origin clients use to reach this server ("actual domain name", spec §5.2). */
     public_base_url: string;
-    /** URL of the OIDC Provider configuration document (well-known `oidc_discovery`, spec §3.1). */
+    /** URL of the OIDC Provider configuration document (well-known `oidc_discovery`, spec §5.2). */
     oidc_discovery: string;
   };
   identity: {
     /** beta.15 §6.1.3: actor ID-Cert lifetime SHOULD be max 60 days. */
     cert_validity_days: number;
+  };
+  auth: {
+    /** Dev login route (POST /.p2/dev/login), v0 stand-in — default OFF. */
+    dev_login: boolean;
+    /** Created on first boot when the user store is empty. */
+    bootstrap_admin_username?: string;
+    bootstrap_admin_password?: string;
+    /** Failed logins per IP+username before 429. */
+    login_rate_limit_max: number;
+    login_rate_limit_window_s: number;
+    /** Lifetime of the browser login session cookie. */
+    web_session_ttl_s: number;
+    /** Sensitive-action challenge nonce lifetime (§6.6.2 "challenge TTL"). */
+    challenge_ttl_s: number;
+    /** max_auth_age advertised in sensitive-action challenges (§6.6.1: use 120). */
+    max_auth_age_s: number;
+    /** `auto` derives from public_base_url scheme; `true`/`false` force. */
+    secure_cookies: "auto" | boolean;
+  };
+  oidc: {
+    /** Issuer identifier. Defaults to server.public_base_url. */
+    issuer: string;
+    /** Accepted public client ids (PKCE only, token_endpoint_auth_methods_supported: ["none"]). */
+    client_ids: string[];
+    /** Accepted redirect_uri allowlist for the public clients. */
+    redirect_uris: string[];
+    /** Authorization code lifetime (one-time codes). */
+    code_ttl_s: number;
+    access_token_ttl_s: number;
+    id_token_ttl_s: number;
   };
   rawr: {
     enabled: boolean;
@@ -33,6 +65,7 @@ export interface CacophonyConfig {
 const DEFAULTS: CacophonyConfig = {
   server: {
     domain: "cacophony.test",
+    host: "127.0.0.1",
     port: 8477,
     data_dir: "./data",
     mail: "admin@cacophony.test",
@@ -42,6 +75,25 @@ const DEFAULTS: CacophonyConfig = {
   },
   identity: {
     cert_validity_days: 60,
+  },
+  auth: {
+    dev_login: false,
+    bootstrap_admin_username: undefined,
+    bootstrap_admin_password: undefined,
+    login_rate_limit_max: 5,
+    login_rate_limit_window_s: 900,
+    web_session_ttl_s: 7 * 24 * 3600,
+    challenge_ttl_s: 600,
+    max_auth_age_s: 120,
+    secure_cookies: "auto",
+  },
+  oidc: {
+    issuer: "",
+    client_ids: ["cacophony-web"],
+    redirect_uris: [],
+    code_ttl_s: 120,
+    access_token_ttl_s: 3600,
+    id_token_ttl_s: 300,
   },
   rawr: {
     enabled: true,
@@ -70,6 +122,12 @@ function deepMerge<T>(base: T, patch: Record<string, unknown>): T {
   return out as T;
 }
 
+const boolEnv = (raw: string): boolean | null => {
+  if (raw === "1" || raw.toLowerCase() === "true") return true;
+  if (raw === "0" || raw.toLowerCase() === "false") return false;
+  return null;
+};
+
 /**
  * Load config from a TOML file, then apply CACOPHONY_* environment overrides.
  * Resolution order: defaults < cacophony.toml < environment variables.
@@ -92,10 +150,14 @@ export function loadConfig(configPath?: string): CacophonyConfig {
     }
   }
 
-  let config = deepMerge(DEFAULTS, fileConfig as Record<string, unknown>);
+  const config = deepMerge(DEFAULTS, fileConfig as Record<string, unknown>);
 
+  // --- [server] -------------------------------------------------------------
   if (process.env["CACOPHONY_PORT"]) {
     config.server.port = Number(process.env["CACOPHONY_PORT"]);
+  }
+  if (process.env["CACOPHONY_HOST"]) {
+    config.server.host = process.env["CACOPHONY_HOST"];
   }
   if (process.env["CACOPHONY_DATA"]) {
     config.server.data_dir = process.env["CACOPHONY_DATA"];
@@ -103,15 +165,48 @@ export function loadConfig(configPath?: string): CacophonyConfig {
   if (process.env["CACOPHONY_DOMAIN"]) {
     config.server.domain = process.env["CACOPHONY_DOMAIN"];
   }
+  if (process.env["CACOPHONY_PUBLIC_BASE_URL"]) {
+    config.server.public_base_url = process.env["CACOPHONY_PUBLIC_BASE_URL"];
+  }
+
+  // --- [auth] ----------------------------------------------------------------
+  const devLogin = process.env["CACOPHONY_DEV_LOGIN"] !== undefined
+    ? boolEnv(process.env["CACOPHONY_DEV_LOGIN"])
+    : null;
+  if (devLogin !== null) {
+    config.auth.dev_login = devLogin;
+  }
+  if (process.env["CACOPHONY_ADMIN_USERNAME"]) {
+    config.auth.bootstrap_admin_username = process.env["CACOPHONY_ADMIN_USERNAME"];
+  }
+  if (process.env["CACOPHONY_ADMIN_PASSWORD"]) {
+    config.auth.bootstrap_admin_password = process.env["CACOPHONY_ADMIN_PASSWORD"];
+  }
+
+  // --- [oidc] ----------------------------------------------------------------
+  if (process.env["CACOPHONY_ISSUER"]) {
+    config.oidc.issuer = process.env["CACOPHONY_ISSUER"];
+  }
 
   if (!config.server.public_base_url) {
     // Dev default: the "actual domain name" is localhost.
     config.server.public_base_url = `http://127.0.0.1:${config.server.port}`;
   }
+  if (!config.oidc.issuer) {
+    config.oidc.issuer = config.server.public_base_url;
+  }
+  // Default redirect allowlist: the public origin's callback plus localhost
+  // development callbacks. Override via [oidc].redirect_uris for production.
+  if (config.oidc.redirect_uris.length === 0) {
+    config.oidc.redirect_uris = [
+      `${config.server.public_base_url}/callback`,
+      "http://127.0.0.1/callback",
+      "http://localhost/callback",
+    ];
+  }
+  // v0.3.0: the built-in OIDC provider is live — advertise its discovery doc.
   if (!config.server.oidc_discovery) {
-    // v0: no built-in IdP yet; advertise the dev issuer's discovery document.
-    // The witnessed OIDC flow (§4.2.2.2) replaces this in M1.
-    config.server.oidc_discovery = `${config.server.public_base_url}/.p2/dev/oidc-discovery`;
+    config.server.oidc_discovery = `${config.server.public_base_url}/.well-known/openid-configuration`;
   }
 
   return config;

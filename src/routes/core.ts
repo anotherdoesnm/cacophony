@@ -11,11 +11,12 @@ import { issueActorIdCert, CsrError } from "../idcert/issue.js";
 import type { SessionStore } from "../sessions/store.js";
 import { requireAuth } from "../sessions/auth.js";
 import type { EventBus } from "../events/bus.js";
-import { parseFid, type CacheableIDCert } from "../types.js";
+import { parseFid, sameSessionId, type CacheableIDCert } from "../types.js";
+import type { SensitiveValidation } from "../oidc/sensitive.js";
 
 const CORE_BASE = "/.p2/core/v1";
 
-/** beta.15 §4.4: challenge strings are JCS-encoded JSON with this context. */
+/** §4.6: challenge strings are JCS-encoded JSON with this context. */
 const KEYTRIAL_CONTEXT = "polyproto.core.v1.keytrial";
 
 /**
@@ -30,7 +31,7 @@ function jcsSerialize(value: Record<string, string | number>): string {
   return `{${parts.join(",")}}`;
 }
 
-/** Nonce of ASCII printable characters excluding space (0x21-0x7E), beta.15 §4.3.1/§4.4. */
+/** Nonce of ASCII printable characters excluding space (0x21-0x7E), spec §4.6/§6.6.1. */
 function asciiNonce(length: number): string {
   const alphabet =
     "!\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
@@ -47,13 +48,12 @@ interface ActorCertRecord {
 }
 
 /**
- * Build a CacheableIDCert per beta.15 §6.1.4: the cacheSignature is Ed25519
- * (hex) over "{decimalSerial} {cacheNotValidBefore} {cacheNotValidAfter}"
- * (plus " {invalidatedAt}" when present) — byte-for-byte the concatenation
- * polyproto-sdk's CacheableIdCert::verify computes. Timestamps are serialized
- * as JSON strings, matching the spec's "JSON type: String" table and the
- * SDK's u64_json_string serde helper (the beta.13 OpenAPI snapshot still says
- * integer; the prose and the reference implementation win).
+ * Build a CacheableIDCert (spec §9.6): the cacheSignature is Ed25519 (hex)
+ * over "{decimalSerial} {cacheNotValidBefore} {cacheNotValidAfter}", plus
+ * " {invalidatedAt}" when present — byte-for-byte the concatenation
+ * polyproto-sdk's CacheableIdCert::verify computes. Timestamps are JSON
+ * strings of u64 (prose + SDK u64_json_string; the stale beta.13 OpenAPI
+ * snapshot says integer — the prose wins).
  */
 async function cacheableIdCert(
   identity: ServerIdentity,
@@ -88,24 +88,30 @@ function pushCert(actorCerts: Map<string, ActorCertRecord[]>, fid: string, rec: 
   else actorCerts.set(fid, [rec]);
 }
 
+/** The sensitive-action seam (spec §6.6): issue challenges and validate
+ * X-P2-Sensitive-Solution ID tokens. Implemented in src/oidc/sensitive.ts. */
+export interface SensitiveGate {
+  issueChallenge(fid: string, hsat: string): { nonce: string; max_auth_age: number };
+  validate(solution: string, expectedSub: string, hsat: string): Promise<SensitiveValidation>;
+}
+
 /**
- * Core API routes implemented in v0 (paths per the beta.15-era OpenAPI plus
- * the beta.15 prose flow §4.2.2.2):
- *   GET  /capabilities                  — extension advertisement (§3.6)
+ * Core API routes implemented in v0 (paths per the beta.13-era OpenAPI plus
+ * the prose flow, spec §6.7):
+ *   GET  /capabilities                  — extension advertisement (§5.7)
  *   GET  /contact                       — operator contact
- *   POST /idcert, POST /idcert/generate — initial ID-Cert issuance (§4.2.2.2);
+ *   POST /idcert, POST /idcert/generate — initial ID-Cert issuance (§6.7);
  *                                         second issuance on the same HSAT is a
- *                                         sensitive action (§4.3.1)
- *   PUT  /idcert                        — same-key renewal (§6.1.3)
+ *                                         sensitive action (§6.6)
+ *   PUT  /idcert                        — same-key renewal (§9.1)
  *   GET  /idcert/server                 — server ID-Cert as CacheableIDCert
  *   GET  /idcert/actor/:fid             — actor certificates as CacheableIDCert[]
- *   GET  /session/auth                  — key trial challenge string (§4.2.2.1, §4.4)
+ *   GET  /session/auth                  — key trial challenge string (§6.8, §4.6)
  *   POST /session/auth                  — key trial completion (foreign actors; s2s in M2)
- *   GET  /keytrial/:fid                 — transparency registry of completed trials (§4.4)
+ *   GET  /keytrial/:fid                 — transparency registry of completed trials (§4.6)
  *   GET  /sessions                      — session records of the authenticated actor
  *   DELETE /session                     — revoke the current session
  *   DELETE /session/:sessionId          — revoke another session
- *   POST /.p2/dev/login                 — v0 dev-only session minting (not in spec)
  */
 export function coreRoute(
   config: CacophonyConfig,
@@ -114,6 +120,7 @@ export function coreRoute(
   events: EventBus,
   actorCerts: Map<string, ActorCertRecord[]>,
   keyTrials: Map<string, KeyTrialEntry>,
+  sensitive: SensitiveGate,
 ): Hono {
   const route = new Hono();
 
@@ -168,27 +175,32 @@ export function coreRoute(
     const internal = sessions.getInternal(auth.token);
     if (!internal) return c.json({ error: "invalid or revoked session token" }, 401);
 
-    // beta.15 §4.2.2.2: each HSAT authorizes exactly one initial ID-Cert.
-    // Once the allowance is consumed, additional issuance is a sensitive
-    // action (§4.3.1): answer 401 with a challenge nonce.
+    // spec §6.7: each HSAT authorizes exactly one initial ID-Cert. Once the
+    // allowance is consumed, additional issuance is a sensitive action (§6.6):
+    // answer 401 with a challenge nonce, then validate the ID token proof.
+    let additional = false;
     if (internal.initialIdCertIssued) {
       const solution = c.req.header("X-P2-Sensitive-Solution");
       if (solution !== undefined) {
-        // v0 has no upstream IdP yet, so the OIDC ID token proof cannot be
-        // validated; per §4.3.3 a failed validation MUST be rejected with 403.
+        const verdict = await sensitive.validate(solution, auth.fid, auth.token);
+        if (!verdict.ok) {
+          // A failed validation MUST be rejected with 403 (spec §6.6.3).
+          return c.json({ error: `sensitive action proof rejected: ${verdict.error}` }, 403);
+        }
+        // Proof valid, nonce consumed: issue an ADDITIONAL certificate; the
+        // session record keeps its initial binding untouched.
+        additional = true;
+      } else {
+        const challenge = sensitive.issueChallenge(auth.fid, auth.token);
         return c.json(
-          { error: "sensitive action proof rejected: no upstream IdP configured in v0 (M1)" },
-          403,
+          {
+            type: "sensitive_action_required",
+            nonce: challenge.nonce,
+            max_auth_age: challenge.max_auth_age,
+          },
+          401,
         );
       }
-      return c.json(
-        {
-          type: "sensitive_action_required",
-          nonce: asciiNonce(48),
-          max_auth_age: 120,
-        },
-        401,
-      );
     }
 
     const csrPem = await readCsrPem(c);
@@ -197,9 +209,10 @@ export function coreRoute(
       const issued = await issueActorIdCert(identity, csrPem, config.server.domain, {
         validityDays: config.identity.cert_validity_days,
       });
-      // Session IDs MUST be unique per actor while in use (beta.15 §6.1.1).
+      // Session IDs MUST be unique per actor while in use (spec §3.2), compared
+      // case-insensitively.
       const liveCollision = (actorCerts.get(issued.dn.fid) ?? []).some(
-        (cert) => cert.sessionId === issued.dn.sessionId && cert.invalidatedAt === undefined,
+        (cert) => sameSessionId(cert.sessionId, issued.dn.sessionId) && cert.invalidatedAt === undefined,
       );
       if (liveCollision) {
         return c.json(
@@ -207,9 +220,11 @@ export function coreRoute(
           400,
         );
       }
-      const bound = sessions.bindInitialCert(auth.token, issued.dn.sessionId, issued.serial, issued.pem);
-      if (!bound) {
-        return c.json({ error: "initial ID-Cert allowance already consumed" }, 401);
+      if (!additional) {
+        const bound = sessions.bindInitialCert(auth.token, issued.dn.sessionId, issued.serial, issued.pem);
+        if (!bound) {
+          return c.json({ error: "initial ID-Cert allowance already consumed" }, 401);
+        }
       }
       pushCert(actorCerts, issued.dn.fid, {
         pem: issued.pem,
@@ -224,7 +239,7 @@ export function coreRoute(
       });
       return c.json({ idCert: issued.pem }, 201);
     } catch (error) {
-      // A rejected ID-CSR MUST NOT consume the allowance (beta.15 §4.2.1).
+      // A rejected ID-CSR MUST NOT consume the allowance (spec §6.4.1).
       if (error instanceof CsrError) {
         return c.json({ error: error.message }, 400);
       }
@@ -232,8 +247,8 @@ export function coreRoute(
     }
   };
 
-  // beta.15 prose (§4.2.2.2 diagram) uses POST /idcert/generate; the
-  // beta.13-era OpenAPI snapshot uses POST /idcert. Serve both spellings.
+  // The prose (§6.7 diagram) uses POST /idcert/generate; the beta.13-era
+  // OpenAPI snapshot uses POST /idcert. Serve both spellings.
   route.post(`${CORE_BASE}/idcert`, requireAuth(sessions), initialIssuanceHandler);
   route.post(`${CORE_BASE}/idcert/generate`, requireAuth(sessions), initialIssuanceHandler);
 
@@ -242,7 +257,7 @@ export function coreRoute(
     const internal = sessions.getInternal(auth.token);
     if (!internal) return c.json({ error: "invalid or revoked session token" }, 401);
 
-    // beta.15 §6.1.3: renewal = new ID-Cert with the SAME session ID and the
+    // spec §9.1: renewal = new ID-Cert with the SAME session ID and the
     // SAME keying material, for the session identified by the HSAT. It is not
     // a sensitive action and does not consume the initial allowance.
     if (!internal.initialIdCertIssued || internal.sessionId === null) {
@@ -257,9 +272,9 @@ export function coreRoute(
       const issued = await issueActorIdCert(identity, csrPem, config.server.domain, {
         validityDays: config.identity.cert_validity_days,
       });
-      if (issued.dn.sessionId !== internal.sessionId) {
+      if (!sameSessionId(issued.dn.sessionId, internal.sessionId)) {
         return c.json(
-          { error: "renewal requires the CSR session id to match the session's bound session id" },
+          { error: "renewal requires the CSR session id to match the session's bound session id (case-insensitive, spec §3.2)" },
           400,
         );
       }
@@ -269,14 +284,14 @@ export function coreRoute(
       }) as Buffer;
       if (!Buffer.from(issued.spkiDer).equals(currentSpki)) {
         return c.json(
-          { error: "renewal requires the same keying material as the current ID-Cert (beta.15 §6.1.3)" },
+          { error: "renewal requires the same keying material as the current ID-Cert (spec §9.1)" },
           400,
         );
       }
       // Supersede the session's previous certificates: no two valid certs for
-      // one session id may exist concurrently (beta.15 §6.1.1).
+      // one session id may exist concurrently (spec §3.2).
       for (const cert of actorCerts.get(issued.dn.fid) ?? []) {
-        if (cert.sessionId === issued.dn.sessionId && cert.invalidatedAt === undefined) {
+        if (sameSessionId(cert.sessionId, issued.dn.sessionId) && cert.invalidatedAt === undefined) {
           cert.invalidatedAt = Math.floor(Date.now() / 1000);
         }
       }
@@ -318,7 +333,7 @@ export function coreRoute(
     return c.json(result);
   });
 
-  // --- Key trials (beta.15 §4.2.2.1 + §4.4) ---------------------------------
+  // --- Key trials (spec §4.6 + §6.8) ----------------------------------------
   // GET /session/auth issues a challenge string; the actor signs the entire
   // JCS string with their private identity key and would POST the completion
   // to POST /session/auth. Completing a trial against a FOREIGN actor
@@ -350,7 +365,7 @@ export function coreRoute(
     if (!parsedFid) return c.json({ error: "malformed federation ID" }, 400);
     if (parsedFid.domain === config.server.domain) {
       return c.json(
-        { error: "local actors authenticate through the witnessed OIDC flow (beta.15 §4.2.2.2), not the foreign-server key trial" },
+        { error: "local actors authenticate through the witnessed OIDC flow (spec §6.7), not the foreign-server key trial" },
         400,
       );
     }
@@ -360,7 +375,7 @@ export function coreRoute(
     );
   });
 
-  // Transparency registry (beta.15 §4.4): only completed trials whose
+  // Transparency registry (spec §4.6): only completed trials whose
   // expiration has passed are fetchable.
   route.get(`${CORE_BASE}/keytrial/:fid`, (c) => {
     const fid = c.req.param("fid")!.toLowerCase();
@@ -392,27 +407,6 @@ export function coreRoute(
     const sessionId = c.req.param("sessionId")!;
     const ok = sessions.revokeById(auth!.fid, sessionId);
     return ok ? c.body(null, 204) : c.json({ error: "session not found" }, 404);
-  });
-
-  // --- v0 dev-only login (replaced by the OIDC witnessed flow in M1) ----------
-  route.post("/.p2/dev/login", async (c) => {
-    const body = (await c.req.json().catch(() => ({}))) as {
-      fid?: string;
-      clientHint?: string;
-    };
-    const fid = (body.fid ?? "").toLowerCase();
-    if (!fid.endsWith(`@${config.server.domain}`)) {
-      return c.json(
-        { error: `dev login only serves local actors (@${config.server.domain})` },
-        403,
-      );
-    }
-    const { token, record } = sessions.createSession(fid, body.clientHint);
-    return c.json({
-      hsat: token,
-      session: record,
-      note: "dev-only token; the witnessed OIDC flow (beta.15 §4.2.2.2) lands in M1",
-    });
   });
 
   return route;

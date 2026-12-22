@@ -22,7 +22,7 @@ export interface ResourceInformation {
   access: ResourceAccessProperties;
 }
 
-/** models.SessionRecord. `sessionId`/`idCertSerial` are null while the session is pending initial ID-Cert creation (beta.15 §4.2.1). */
+/** models.SessionRecord. `sessionId`/`idCertSerial` are null while the session is pending initial ID-Cert creation (spec §6.4.1). */
 export interface SessionRecord {
   sessionId: string | null;
   idCertSerial: number | null;
@@ -47,11 +47,24 @@ export const FID_PATTERN =
   /^[a-z0-9._%+-]{1,160}@[a-z0-9-]+(\.[a-z0-9-]+)*(:[0-9]{1,5})?$/;
 
 /**
- * Session ID (spec §6.1.1.3): an ASN.1 IA5String of 1-32 characters chosen by
- * the actor. IA5String means every code point is ASCII (<= 0x7F).
+ * Session ID (spec §3.2, beta.16): an ASN.1 PrintableString of 1–256 characters
+ * chosen by the actor, without whitespace. Comparisons are case-insensitive;
+ * the printable charset below is the strict X.680 PrintableString alphabet
+ * minus space, so every decoder anywhere can parse the encoded value.
+ *
+ * (beta.15 required an IA5String of 1–32 chars; beta.16 relaxed the length and
+ * switched the string type — and the polyproto-sdk has not caught up to that
+ * yet, still enforcing IA5/1-32. We follow the prose, as always.)
  */
+const SESSION_ID_CHARSET = /^[A-Za-z0-9'()+,\-./:=?]{1,256}$/;
+
 export function isValidSessionId(sessionId: string): boolean {
-  return sessionId.length >= 1 && sessionId.length <= 32 && /^[\x00-\x7F]+$/.test(sessionId);
+  return SESSION_ID_CHARSET.test(sessionId);
+}
+
+/** Case-insensitive session id comparison (spec §3.2). */
+export function sameSessionId(a: string, b: string): boolean {
+  return a.toLowerCase() === b.toLowerCase();
 }
 
 /** Parse an FID into its parts. Returns null if malformed. */

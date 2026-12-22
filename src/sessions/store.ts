@@ -18,15 +18,15 @@ interface StoredSession extends SessionRecord {
 }
 
 /**
- * Session records + bearer tokens (HSAT stand-in).
+ * Session records + bearer tokens (HSATs).
  *
- * beta.15 §4.2.1: sessions start "pending" (sessionId and idCertSerial are
+ * spec §6.4.1: sessions start "pending" (sessionId and idCertSerial are
  * null); the actor-chosen session ID from the first ID-CSR is bound to the
  * record atomically with the consumption of the one-time initial ID-Cert
  * allowance. Rejected ID-CSRs MUST NOT consume the allowance.
  *
- * v0 ships a dev login (POST /.p2/dev/login) instead of the full witnessed
- * OIDC flow (§4.2.2.2) — the real flow is milestone M1.
+ * HSATs are minted by the OIDC token endpoint after a witnessed code
+ * exchange (spec §6.7); the dev login route is an optional testing backdoor.
  */
 export class SessionStore {
   private sessions = new Map<string, StoredSession>();
@@ -141,7 +141,12 @@ export class SessionStore {
 
   revokeById(fid: string, sessionId: string): boolean {
     for (const [token, session] of this.sessions.entries()) {
-      if (session.fid === fid && session.sessionId === sessionId) {
+      // Session IDs compare case-insensitively (spec §3.2).
+      if (
+        session.fid === fid &&
+        session.sessionId !== null &&
+        session.sessionId.toLowerCase() === sessionId.toLowerCase()
+      ) {
         this.sessions.delete(token);
         this.persist();
         this.events.publish({ kind: "session.revoked", fid, sessionId });

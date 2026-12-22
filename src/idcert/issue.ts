@@ -5,7 +5,7 @@
 import * as asn1js from "asn1js";
 import { CertificationRequest } from "pkijs";
 import * as x509 from "@peculiar/x509";
-import { parseActorDn, homeServerDn, OID_RDN_DOMAIN_COMPONENT } from "./dn.js";
+import { parseActorDn, homeServerDn, OID_RDN_DOMAIN_COMPONENT, OID_RDN_UNIQUE_IDENTIFIER } from "./dn.js";
 import type { ServerIdentity } from "./ca.js";
 import type { ParsedActorDn } from "./dn.js";
 
@@ -158,15 +158,19 @@ export async function issueActorIdCert(
 
   // Rebuild the subject Name from the CSR, keeping the CSR's RDN order.
   // DC values are re-encoded as IA5String (standard for domainComponent);
-  // everything else uses the default UTF8String.
+  // the session id (uniqueIdentifier) is re-encoded as PrintableString per
+  // beta.16 §3.2; everything else uses the default UTF8String.
   const subjectName = new x509.Name(
     contents.subject.map((rdn) => {
-      const out: Record<string, string[] | Array<{ ia5String: string }>> = {};
+      const out: Record<string, string[] | Array<{ ia5String: string } | { printableString: string }>> = {};
       for (const [oid, value] of Object.entries(rdn)) {
-        out[oid] =
-          oid === OID_RDN_DOMAIN_COMPONENT
-            ? [{ ia5String: value as string }]
-            : [value as string];
+        if (oid === OID_RDN_DOMAIN_COMPONENT) {
+          out[oid] = [{ ia5String: value as string }];
+        } else if (oid === OID_RDN_UNIQUE_IDENTIFIER) {
+          out[oid] = [{ printableString: value as string }];
+        } else {
+          out[oid] = [value as string];
+        }
       }
       return out;
     }) as unknown as ConstructorParameters<typeof x509.Name>[0],
