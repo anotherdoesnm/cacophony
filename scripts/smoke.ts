@@ -40,6 +40,7 @@ import * as x509 from "@peculiar/x509";
 import { X509Certificate, createPublicKey, createHash, randomBytes, verify as verifySignature } from "node:crypto";
 import { hashPassword } from "../src/auth/accounts.js";
 import { WebSessionStore } from "../src/auth/websessions.js";
+import { DeviceGrantStore } from "../src/routes/device.js";
 
 const OID_UID = "0.9.2342.19200300.100.1.1";
 const OID_CN = "2.5.4.3";
@@ -417,7 +418,7 @@ async function main(): Promise<void> {
   let stubServer: HttpServer | null = null;
   const dataDir = mkdtempSync(join(tmpdir(), "cacophony-smoke-"));
   const dataDir2 = mkdtempSync(join(tmpdir(), "cacophony-smoke2-"));
-  console.log(`\ncacophony smoke test v0.5.0 (data: ${dataDir}, home-a instance: ${dataDir2})\n`);
+  console.log(`\ncacophony smoke test v0.5.1 (data: ${dataDir}, home-a instance: ${dataDir2})\n`);
 
   // Ports first: the main instance's [s2s.host_overrides] must point at the
   // home-a instance and the stub server, so their ports need to be known
@@ -1186,6 +1187,10 @@ async function main(): Promise<void> {
       "POST /session/auth: local actors do not use the foreign-server flow (400)",
       trialLocal.status === 400,
     );
+    // Mint a fresh trial right before the POST: the completion handler
+    // refuses to do ANY outbound s2s work unless an unexpired, unused trial
+    // is outstanding (SSRF-amplifier fix), so the 502 must be reachable.
+    await fetch(`${core}/session/auth`);
     const trialForeign = await fetch(`${core}/session/auth`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1195,6 +1200,48 @@ async function main(): Promise<void> {
       "POST /session/auth: unreachable foreign home server -> 502 (mapped host override is a dead port)",
       trialForeign.status === 502,
       `status=${trialForeign.status}`,
+    );
+
+    // Regression (v0.5.1): non-string body fields must answer 400, not 500.
+    const badFidType = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signature: "a".repeat(128), fid: 123, serialNumber: 1 }),
+    });
+    check(
+      "POST /session/auth with non-string fid (123) -> 400, not 500",
+      badFidType.status === 400,
+      `status=${badFidType.status}`,
+    );
+    const badSigType = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signature: { not: "a string" }, fid: "helena@homea.test", serialNumber: 1 }),
+    });
+    check(
+      "POST /session/auth with non-string signature -> 400",
+      badSigType.status === 400,
+      `status=${badSigType.status}`,
+    );
+    const badSerialType = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signature: "a".repeat(128), fid: "helena@homea.test", serialNumber: { bad: true } }),
+    });
+    check(
+      "POST /session/auth with object serialNumber -> 400",
+      badSerialType.status === 400,
+      `status=${badSerialType.status}`,
+    );
+    const badSigShape = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signature: "tooshort", fid: "helena@homea.test", serialNumber: 1 }),
+    });
+    check(
+      "POST /session/auth with wrong-size signature -> 400 (type/shape validation)",
+      badSigShape.status === 400,
+      `status=${badSigShape.status}`,
     );
 
     // --- RawR (spec §12.6 + OpenAPI error contract) -------------------------------------
@@ -1762,9 +1809,14 @@ async function main(): Promise<void> {
     //     (§5.2 rule 5) must never be trusted. The stub serves the MAIN
     //     instance's genuine server ID-Cert (DCs = cacophony.test) under the
     //     domain evil.test — chain and signature are fine, the DCs are not.
+    //     Regression (v0.5.1): a completion POST without any outstanding key
+    //     trial must NOT trigger outbound s2s requests at all — verified by
+    //     counting the stub's inbound requests before/after minting a trial.
     const mainEnvelope = await (await fetch(`${core}/idcert/server`)).json();
+    let stubHits = 0;
     const stubReady = new Promise<void>((resolveStub) => {
       stubServer = createHttpServer((req, res) => {
+        stubHits += 1;
         const url = req.url ?? "";
         if (url === "/.well-known/polyproto-core") {
           res.writeHead(200, { "Content-Type": "application/json" });
@@ -1787,6 +1839,19 @@ async function main(): Promise<void> {
       stubServer!.listen(stubPort, "127.0.0.1", () => resolveStub());
     });
     await stubReady;
+    const stubBefore = stubHits;
+    const noTrialEvil = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signature: "a".repeat(128), fid: `eve@evil.test`, serialNumber: 1 }),
+    });
+    check(
+      "POST /session/auth with NO outstanding key trial -> 403 and zero outbound requests (SSRF gate)",
+      noTrialEvil.status === 403 && stubHits === stubBefore,
+      `status=${noTrialEvil.status} stubHits=${stubHits - stubBefore}`,
+    );
+    // With a trial outstanding the fetch happens — and the DC mismatch is caught.
+    await fetch(`${core}/session/auth`);
     const evilTrial = await fetch(`${core}/session/auth`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -1794,8 +1859,8 @@ async function main(): Promise<void> {
     });
     check(
       "foreign server cert with mismatching DC components is rejected (403, §5.2)",
-      evilTrial.status === 403,
-      `status=${evilTrial.status}`,
+      evilTrial.status === 403 && stubHits >= stubBefore + 2,
+      `status=${evilTrial.status} stubHits=${stubHits - stubBefore}`,
     );
 
     // --- M2: input-constrained device flow (spec §6.10) ------------------------
@@ -1957,6 +2022,55 @@ async function main(): Promise<void> {
     // The verification page requires a web session and CSRF.
     const anonDevice = await fetch(`${base}/device`, { redirect: "manual" });
     check("GET /device without a web session -> 302 to /login", anonDevice.status === 302 && (anonDevice.headers.get("location") ?? "").includes("/login?next="), `${anonDevice.status} ${anonDevice.headers.get("location")}`);
+
+    // Regression (v0.5.1): the FULL anonymous browser path through /device —
+    // safeNext() used to only accept /authorize targets, so the login form
+    // silently replaced next=/device with /authorize and the user landed on
+    // a bare /authorize (400) after signing in. It must be:
+    // GET /device -> 302 /login?next=%2Fdevice -> POST /login -> 302 /device
+    // -> 200 approval form.
+    {
+      const anonJar = new CookieJar();
+      const hop1 = await jarFetch(anonJar, `${base}/device`);
+      const hop1Loc = hop1.headers.get("location") ?? "";
+      check(
+        "anonymous /device redirects to /login?next=%2Fdevice (regression)",
+        hop1.status === 302 && hop1Loc === "/login?next=%2Fdevice",
+        `${hop1.status} ${hop1Loc}`,
+      );
+      const loginPage = await jarFetch(anonJar, `${base}${hop1Loc}`);
+      const loginHtml = await loginPage.text();
+      const anonNext = hiddenValue(loginHtml, "next");
+      const anonCsrf = hiddenValue(loginHtml, "csrf");
+      check(
+        "login form carries next=/device (not rewritten to /authorize) + CSRF",
+        loginPage.status === 200 && anonNext === "/device" && anonCsrf.length > 0,
+        `next=${anonNext}`,
+      );
+      const anonLogin = await jarFetch(anonJar, `${base}/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          username: HELENA.username,
+          password: HELENA.password,
+          csrf: anonCsrf,
+          next: anonNext,
+        }).toString(),
+      });
+      const anonLoginLoc = anonLogin.headers.get("location") ?? "";
+      check(
+        "POST /login with next=/device -> 302 back to /device",
+        anonLogin.status === 302 && anonLoginLoc === "/device",
+        `${anonLogin.status} ${anonLoginLoc}`,
+      );
+      const backToDevice = await jarFetch(anonJar, `${base}/device`);
+      const backHtml = await backToDevice.text();
+      check(
+        "after login the browser lands on the /device approval form (200)",
+        backToDevice.status === 200 && backHtml.includes("Approve device login") && hiddenValue(backHtml, "csrf").length > 0,
+        `status=${backToDevice.status}`,
+      );
+    }
     const anonApprove = await fetch(`${base}/device/approve`, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -2087,6 +2201,54 @@ async function main(): Promise<void> {
       !wsUnit.verifyCsrf(wsCreated.sid, "") &&
         !wsUnit.verifyCsrf("no-such-sid", "") &&
         wsUnit.verifyCsrf(wsCreated.sid, wsUnit.csrfToken(wsCreated.sid)),
+    );
+
+    // --- v0.5.1: DeviceGrantStore.sweepExpired bounds raw HSATs on disk (unit) ------------------
+    // Approved-but-unredeemed grants keep their raw HSAT only until expiry +
+    // grace (300 s); past that the sweeper force-drops them, so an abandoned
+    // device cannot leave a live HSAT in device_grants.json forever.
+    const unitDevDir = join(dataDir, "unit-dev");
+    mkdirSync(unitDevDir, { recursive: true });
+    const unitNow = Math.floor(Date.now() / 1000);
+    const mkGrant = (
+      hash: string,
+      state: "pending" | "approved" | "denied",
+      hsat: string | null,
+      ageSec: number,
+    ): Record<string, unknown> => ({
+      deviceCodeHash: hash,
+      userCode: "AAAAAAAA",
+      state,
+      userId: "u-smoke-unit",
+      fid: "helena@cacophony.test",
+      hsat,
+      session: null,
+      clientHint: "unit",
+      interval: 5,
+      nextPollAt: 0,
+      expiresAt: unitNow - ageSec,
+    });
+    writeFileSync(
+      join(unitDevDir, "device_grants.json"),
+      JSON.stringify([
+        mkGrant("aa-kept-in-grace", "approved", "RAW-HSAT-KEPT", 100), // 100 s past expiry: inside grace
+        mkGrant("bb-beyond-grace", "approved", "RAW-HSAT-DROPPED", 400), // 400 s past expiry: dropped
+        mkGrant("cc-expired-pending", "pending", null, 400), // plain expired: dropped
+        mkGrant("dd-still-live", "pending", null, -100), // unexpired: untouched
+      ]),
+      { mode: 0o600 },
+    );
+    const devUnit = new DeviceGrantStore(unitDevDir);
+    const swept = devUnit.sweepExpired();
+    const devUnitFile = readFileSync(join(unitDevDir, "device_grants.json"), "utf-8");
+    check(
+      "DeviceGrantStore.sweepExpired: raw HSAT dropped past grace, kept inside it; expired pending dropped; live kept",
+      swept === 2 &&
+        !devUnitFile.includes("RAW-HSAT-DROPPED") &&
+        devUnitFile.includes("RAW-HSAT-KEPT") &&
+        devUnitFile.includes("dd-still-live") &&
+        !devUnitFile.includes("cc-expired-pending"),
+      `swept=${swept}`,
     );
 
     console.log(`\nresult: ${passed} passed, ${failed} failed\n`);

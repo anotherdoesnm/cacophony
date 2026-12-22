@@ -18,7 +18,7 @@ the same spec).
 The name: polyphony is many voices agreeing; cacophony is your own noise in
 the mix. Your home, your rules, your noise.
 
-> **Status: v0.5.0, milestone M1 done (+ bugfix round) + two M2 slices
+> **Status: v0.5.1, milestone M1 done (+ two bugfix rounds) + two M2 slices
 > (outbound s2s federation, device authorization flow).** Multi-account
 > capable but still single-tenant oriented, not audited, spec is a beta and
 > will change. Do not feed it your production identity yet.
@@ -142,7 +142,7 @@ clients at `/.p2/core/v1/device/authorize`.
 npm install
 cp cacophony.example.toml cacophony.toml   # edit domain/public_base_url/credentials
 npm run dev                                # serves http://127.0.0.1:8477
-npm run smoke                              # 141-check end-to-end beta.16 conformance test
+npm run smoke                              # 151-check end-to-end beta.16 conformance test
 ```
 
 Bootstrap the first account on an empty data dir:
@@ -230,7 +230,10 @@ other.
   in v0.5.0** (device/authorize + device/token polling with the full
   authorization_pending/slow_down/expired_token/access_denied/HSAT state
   machine, verification page behind the OIDC web login, single-use
-  device_codes, smoke-tested through to a device-issued ID-Cert). Remaining
+  device_codes, smoke-tested through to a device-issued ID-Cert). **v0.5.1**
+  — review round: device-flow login for anonymous browsers, the
+  `POST /session/auth` SSRF-amplifier gate + `api` origin pinning, request
+  type validation, port-aware + validity-clamped federation caches. Remaining
   M2 chunks: SCIM provisioning (externalId = `iss|sub` mapping) — kept on
   the roadmap, but per
   [polyproto-dot-org#235](https://codeberg.org/polyphony/polyproto-dot-org/issues/235)
@@ -260,8 +263,37 @@ other.
 - **Profiles**: §3.4 profile IDs have no routes in any implementation yet —
   tracked as an open question, not scheduled.
 
-## Design notes / known limitations (v0.5.0)
+## Design notes / known limitations (v0.5.1)
 
+- **v0.5.1 bugfix round** (external review of v0.5.0, all regression-tested,
+  141 checks kept green + 10 new):
+  - **Device-flow login for anonymous browsers was broken.** `safeNext()`
+    only accepted `/authorize...` targets, so the actor signing in at
+    `/device` was silently redirected to a bare `/authorize` (400) after the
+    login POST. `safeNext` now also accepts `/device` (and `/device?error=…`
+    feedback), and the full anonymous path
+    (`GET /device -> /login?next=%2Fdevice -> POST /login -> 302 /device ->
+    200 approval form`) is smoke-tested.
+  - **`POST /session/auth` was an outbound-request amplifier.** Completions
+    now check that at least one unexpired, still-unused key trial exists
+    BEFORE any network call — a POST naming an arbitrary foreign FID no
+    longer triggers discovery + cert fetches (verified by counting a stub
+    server's inbound requests). The fetched well-known's `api` field is
+    additionally restricted: it must be an absolute URL whose origin
+    (scheme+host+port) equals the origin the discovery document was served
+    from — otherwise it is both an SSRF and an http-downgrade vector.
+  - **Non-string body fields on `POST /session/auth` (`{"fid":123}`) were a
+    500 TypeError** — every field is type-validated and answers 400.
+  - **`FederationClient` caches** are keyed by domain **and port**
+    (`homea.test` vs `homea.test:8448` no longer share discovery/server-cert
+    entries), and every cache window is clamped by the certificate's own
+    `notAfter` so an expired cert cannot be re-served from cache.
+  - Housekeeping: `package-lock.json` caught up to the real version; the
+    `session.created` event for FSAT minting is published once (by the
+    `ForeignSessionStore`, not additionally by the route handler);
+    approved-but-never-redeemed device grants are force-dropped by the
+    sweeper once `expiresAt + 300 s` passes, bounding how long a raw HSAT
+    sits in `device_grants.json`.
 - **v0.5.0 M2 slice** (input-constrained device flow, §6.10):
   `device_code`s are stored as sha-256 hashes (like FSATs) and are
   single-use — the grant is deleted at the poll that hands out the HSAT, and

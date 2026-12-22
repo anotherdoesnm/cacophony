@@ -158,6 +158,13 @@ export class FederationClient {
     };
   }
 
+  /** Cache key for domain-scoped entries: port is part of the identity —
+   * homea.test and homea.test:8448 are different servers and must never
+   * share discovery or server-cert cache entries. */
+  private cacheKey(domain: string, port?: string): string {
+    return port ? `${domain.toLowerCase()}:${port}` : domain.toLowerCase();
+  }
+
   /** Base URL origin for a domain (host override, then scheme+domain[:port]). */
   private originFor(domain: string, port?: string): string {
     const override = this.options.hostOverrides.get(domain);
@@ -174,7 +181,7 @@ export class FederationClient {
     let response: Response;
     try {
       response = await fetch(url, {
-        headers: { Accept: "application/json", "User-Agent": "cacophony-s2s/0.4" },
+        headers: { Accept: "application/json", "User-Agent": "cacophony-s2s/0.5.1" },
         signal: AbortSignal.timeout(this.options.timeoutMs),
         redirect: "error",
       });
@@ -187,12 +194,22 @@ export class FederationClient {
   /**
    * GET /.well-known/polyproto-core (spec §5.2). The `oidc_discovery` field
    * is REQUIRED; `api` must be an absolute http(s) URL.
+   *
+   * The `api` URL is accepted ONLY when its origin equals the origin we just
+   * fetched the discovery document from — i.e. scheme+host+port of the FID's
+   * domain (or the explicit host override in dev setups). A well-known that
+   * points `api` anywhere else is rejected: it would otherwise be both an
+   * http-downgrade vector and an SSRF vector (an attacker-controlled
+   * well-known could aim all subsequent cert fetches at arbitrary hosts).
    */
   private async discover(domain: string, port?: string): Promise<string> {
-    const cached = this.discoveryCache.get(domain);
+    const key = this.cacheKey(domain, port);
+    const cached = this.discoveryCache.get(key);
     const now = Math.floor(Date.now() / 1000);
     if (cached && cached.expiresAt > now) return cached.apiBase;
-    const url = `${this.originFor(domain, port)}/.well-known/polyproto-core`;
+    const origin = this.originFor(domain, port);
+    const url = `${origin}/.well-known/polyproto-core`;
+    const fetchedOrigin = new URL(url).origin;
     const response = await this.s2sFetch(url);
     if (response.status !== 200) {
       throw new S2sError(
@@ -206,11 +223,23 @@ export class FederationClient {
     if (!doc || typeof doc.api !== "string" || typeof doc.oidc_discovery !== "string") {
       throw new S2sError("malformed", "well-known response must be {api, oidc_discovery} (spec §5.2)");
     }
-    if (!/^https?:\/\//i.test(doc.api)) {
+    let api: URL;
+    try {
+      api = new URL(doc.api);
+    } catch {
       throw new S2sError("malformed", `well-known api must be an absolute URL, got: ${doc.api}`);
     }
+    if (api.username !== "" || api.password !== "") {
+      throw new S2sError("malformed", "well-known api must not carry credentials");
+    }
+    if (api.origin !== fetchedOrigin) {
+      throw new S2sError(
+        "invalid",
+        `well-known api origin (${api.origin}) does not match the origin it was served from (${fetchedOrigin}); refusing to follow`,
+      );
+    }
     const apiBase = doc.api.endsWith("/") ? doc.api : `${doc.api}/`;
-    this.discoveryCache.set(domain, { apiBase, expiresAt: now + DISCOVERY_TTL_S });
+    this.discoveryCache.set(key, { apiBase, expiresAt: now + DISCOVERY_TTL_S });
     return apiBase;
   }
 
@@ -251,7 +280,8 @@ export class FederationClient {
    * be temporally valid, and its cache envelope must verify under its own key.
    */
   async getServerCert(domain: string, port?: string): Promise<ForeignServerCert> {
-    const cached = this.serverCerts.get(domain);
+    const key = this.cacheKey(domain, port);
+    const cached = this.serverCerts.get(key);
     const now = Math.floor(Date.now() / 1000);
     if (cached && cached.entry.cacheNotValidAfter > now) return cached.entry;
 
@@ -308,14 +338,18 @@ export class FederationClient {
 
     await this.verifyCacheEnvelope(envelope, cert.publicKey, cert.serialNumber);
 
+    // The cache entry may be reused only while BOTH the envelope window and
+    // the certificate itself are valid: clamp cacheNotValidAfter by the
+    // cert's own notAfter, or an expired cert could be served from cache.
+    const certValidTo = Math.floor(new Date(cert.validTo).getTime() / 1000);
     const entry: ForeignServerCert = {
       certPem: envelope.idCertPem,
       publicKey: cert.publicKey,
       cert,
       apiBase,
-      cacheNotValidAfter: Number(envelope.cacheNotValidAfter),
+      cacheNotValidAfter: Math.min(Number(envelope.cacheNotValidAfter), certValidTo),
     };
-    this.serverCerts.set(domain, { entry });
+    this.serverCerts.set(key, { entry });
     return entry;
   }
 
@@ -379,15 +413,18 @@ export class FederationClient {
       if (dnResult.dn.fid !== fid) continue; // uid must be exactly this FID
 
       await this.verifyCacheEnvelope(envelope, server.publicKey, cert.serialNumber);
+      const certValidTo = Math.floor(new Date(cert.validTo).getTime() / 1000);
       entries.push({
         certPem: envelope.idCertPem,
         cert,
         serialHex: cert.serialNumber.replace(/^0+(?=.)/, ""),
         serialDecimal: serialDecimal(cert.serialNumber),
         sessionId: dnResult.dn.sessionId,
-        cacheNotValidAfter: Number(envelope.cacheNotValidAfter),
+        cacheNotValidAfter: Math.min(Number(envelope.cacheNotValidAfter), certValidTo),
       });
-      earliestExpiry = Math.min(earliestExpiry, Number(envelope.cacheNotValidAfter));
+      // The whole actor-cert cache entry dies with its soonest expiry —
+      // envelope window OR certificate notAfter, whichever comes first.
+      earliestExpiry = Math.min(earliestExpiry, Number(envelope.cacheNotValidAfter), certValidTo);
     }
 
     if (entries.length > 0 && earliestExpiry < Number.MAX_SAFE_INTEGER) {

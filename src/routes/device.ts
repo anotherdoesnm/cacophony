@@ -48,6 +48,14 @@ interface DeviceGrant {
   expiresAt: number;
 }
 
+/**
+ * How long an approved-but-unredeemed grant outlives its own expiry before the
+ * sweeper force-drops it. The grace covers a poll racing just past expiry
+ * (clock skew, in-flight request); without a bound the raw HSAT would linger
+ * in device_grants.json forever if the device simply never polled again.
+ */
+const REDEEM_GRACE_S = 300;
+
 export class DeviceGrantStore {
   private grants = new Map<string, DeviceGrant>();
   private path: string;
@@ -157,14 +165,26 @@ export class DeviceGrantStore {
     return null;
   }
 
-  /** Sweeper: expired grants are deleted (their polls answer expired_token once, then unknown). */
+  /**
+   * Sweeper: expired grants are deleted (their polls answer expired_token
+   * once, then unknown). Approved-but-unredeemed ones are kept until
+   * expiry + REDEEM_GRACE_S (so a poll racing just past expiry still gets
+   * its HSAT), then force-dropped — the raw HSAT must not linger on disk
+   * indefinitely just because the device never polled again.
+   */
   sweepExpired(): number {
     const now = Math.floor(Date.now() / 1000);
     let dropped = 0;
     for (const [hash, grant] of this.grants) {
-      if (grant.expiresAt <= now && !(grant.state === "approved" && grant.hsat !== null)) {
-        // Approved-but-unredeemed grants still answer expired_token until their
-        // first post-approval poll; pure pending/expired ones go now.
+      if (grant.state === "approved" && grant.hsat !== null) {
+        // Raw HSAT still on disk: bounded by expiry + grace, then force-dropped.
+        if (grant.expiresAt + REDEEM_GRACE_S <= now) {
+          this.grants.delete(hash);
+          dropped += 1;
+        }
+        continue;
+      }
+      if (grant.expiresAt <= now) {
         this.grants.delete(hash);
         dropped += 1;
       }

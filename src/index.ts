@@ -87,7 +87,7 @@ async function main(): Promise<void> {
   app.get("/", (c) =>
     c.json({
       name: "cacophony",
-      version: "0.5.0",
+      version: "0.5.1",
       well_known: "/.well-known/polyproto-core",
       core_api: `${config.server.public_base_url}/.p2/core/`,
       oidc_discovery: "/.well-known/openid-configuration",

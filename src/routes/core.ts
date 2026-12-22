@@ -381,10 +381,23 @@ export function coreRoute(
 
   route.post(`${CORE_BASE}/session/auth`, async (c) => {
     const body = (await c.req.json().catch(() => null)) as
-      | { signature?: string; fid?: string; serialNumber?: number | string }
+      | { signature?: unknown; fid?: unknown; serialNumber?: unknown }
       | null;
-    if (!body?.signature || !body.fid || body.serialNumber === undefined) {
-      return c.json({ error: "body must be { signature, fid, serialNumber }" }, 400);
+    // Type-validate every field BEFORE touching it (a non-string fid used to
+    // be a 500 TypeError) and before any other work happens.
+    if (
+      !body ||
+      typeof body.signature !== "string" ||
+      body.signature.length === 0 ||
+      typeof body.fid !== "string" ||
+      body.fid.length === 0 ||
+      (typeof body.serialNumber !== "number" && typeof body.serialNumber !== "string") ||
+      Number.isNaN(Number(body.serialNumber))
+    ) {
+      return c.json(
+        { error: "body must be { signature: string, fid: string, serialNumber: number|string }" },
+        400,
+      );
     }
     const fid = body.fid.toLowerCase();
     const parsedFid = parseFid(fid);
@@ -415,6 +428,26 @@ export function coreRoute(
       wantedSerial = BigInt(String(body.serialNumber));
     } catch {
       return c.json({ error: "serialNumber must be an integer (decimal)" }, 400);
+    }
+
+    // Gate the outbound s2s work on a locally-checkable precondition FIRST:
+    // unless at least one unexpired, still-unused key trial is outstanding,
+    // no completion can possibly succeed — so no network request is made.
+    // Without this, any caller could point discovery + cert fetches at
+    // arbitrary hosts (SSRF amplifier) with a single unauthenticated POST.
+    const nowBeforeFetch = Math.floor(Date.now() / 1000);
+    let hasOutstandingTrial = false;
+    for (const entry of keyTrials.values()) {
+      if (entry.expires >= nowBeforeFetch && entry.completions.length === 0) {
+        hasOutstandingTrial = true;
+        break;
+      }
+    }
+    if (!hasOutstandingTrial) {
+      return c.json(
+        { error: "signature does not solve any outstanding, unexpired, still-unused challenge string" },
+        403,
+      );
     }
 
     // §6.8 steps 8-10: fetch the actor's ID-Cert from their home server and
@@ -461,10 +494,11 @@ export function coreRoute(
       );
     }
 
-    // Mint the FSAT (spec §6.8: generate token, hash and store it).
+    // Mint the FSAT (spec §6.8: generate token, hash and store it). The
+    // session.created event is published by ForeignSessionStore.createSession
+    // itself — publishing it here as well duplicated the event.
     const minted = foreignSessions.createSession(fid, cert.sessionId, cert.serialDecimal);
     matched.completions.push({ fid, serialNumber: Number(wantedSerial), signature: toHex(signature) });
-    events.publish({ kind: "session.created", fid, sessionId: cert.sessionId });
     return c.json({ fsat: minted.token, session: minted.record }, 200);
   });
 

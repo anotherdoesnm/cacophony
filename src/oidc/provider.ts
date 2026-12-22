@@ -104,11 +104,21 @@ function setCookie(
   c.header("Set-Cookie", parts.join("; "), { append: true });
 }
 
-/** Validate the `next` parameter of login pages (relative /authorize URLs
- * only). The value arrives already URL-decoded from query/form parsing — do
- * NOT decode again, or nonce values containing '%' escapes get corrupted. */
+/**
+ * Validate the `next` parameter of login pages: relative, server-generated
+ * continuation URLs only — the interactive OIDC authorize page (`/authorize`,
+ * possibly with query) and the §6.10 device verification page (`/device`,
+ * possibly with our own `?error=` feedback). The value arrives already
+ * URL-decoded from query/form parsing — do NOT decode again, or nonce values
+ * containing '%' escapes get corrupted. Anything else (open redirect,
+ * protocol-relative `//host`, foreign path) falls back to `/authorize`.
+ */
+const NEXT_PATHS = ["/authorize", "/device"] as const;
+
 function safeNext(rawNext: string | undefined): string {
-  if (rawNext && rawNext.startsWith("/authorize") && !rawNext.startsWith("//")) return rawNext;
+  if (rawNext && !rawNext.startsWith("//") && NEXT_PATHS.some((p) => rawNext.startsWith(p))) {
+    return rawNext;
+  }
   return "/authorize";
 }
 
