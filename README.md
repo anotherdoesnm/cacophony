@@ -142,7 +142,7 @@ clients at `/.p2/core/v1/device/authorize`.
 npm install
 cp cacophony.example.toml cacophony.toml   # edit domain/public_base_url/credentials
 npm run dev                                # serves http://127.0.0.1:8477
-npm run smoke                              # 139-check end-to-end beta.16 conformance test
+npm run smoke                              # 141-check end-to-end beta.16 conformance test
 ```
 
 Bootstrap the first account on an empty data dir:

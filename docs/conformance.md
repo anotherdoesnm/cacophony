@@ -16,7 +16,7 @@ polyproto-sdk @ main). The newest pre-compiled OpenAPI snapshot in
 primary source here, as always. v0.4.0 adds the M2 s2s slice (outbound
 federation, `POST /session/auth` completion, FSATs) on top of the v0.3.0
 audit + the v0.3.1 bugfix round; every new behavior is covered by the smoke
-suite (now 139 checks, including a full cross-instance key trial and the §6.10 device flow through to a device ID-Cert).
+suite (now 141 checks, including a full cross-instance key trial and the §6.10 device flow through to a device ID-Cert).
 
 Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 **prose > SDK > stale OpenAPI** and note the discrepancy below.
@@ -171,7 +171,7 @@ profile routes — milestones M2/M3; see README for the plan. (`/device/authoriz
 and `/device/token` are implemented — see the §6.10 row.)
 
 stimmgabel (the ecosystem conformance test suite) is not published yet —
-`npm run smoke` (139 checks) remains the executable conformance control, plus
+`npm run smoke` (141 checks) remains the executable conformance control, plus
 `scripts/openssl_check.ts` for DER-level inspection of issued certificates.
 The M2 slice is smoke-tested across two live cacophony instances (the actor's
 home server issues the real cert; the authenticating server fetches and
