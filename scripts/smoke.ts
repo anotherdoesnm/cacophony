@@ -41,7 +41,7 @@
  */
 
 import "reflect-metadata";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:net";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, statSync, existsSync, mkdirSync } from "node:fs";
@@ -434,7 +434,7 @@ async function main(): Promise<void> {
   const dataDir = mkdtempSync(join(tmpdir(), "cacophony-smoke-"));
   const dataDir2 = mkdtempSync(join(tmpdir(), "cacophony-smoke2-"));
   const dataDir3 = mkdtempSync(join(tmpdir(), "cacophony-smoke3-"));
-  console.log(`\ncacophony smoke test v0.6.0 (data: ${dataDir}, home-a: ${dataDir2}, upstream: ${dataDir3})\n`);
+  console.log(`\ncacophony smoke test v0.6.1 (data: ${dataDir}, home-a: ${dataDir2}, upstream: ${dataDir3})\n`);
 
   // Ports first: the main instance's [s2s.host_overrides] must point at the
   // home-a instance and the stub server, so their ports need to be known
@@ -2285,7 +2285,7 @@ async function main(): Promise<void> {
     });
     const opJwk = opPublicKey.export({ format: "jwk" }) as Record<string, string>;
     const OP_KID = "smoke-op-rsa-1";
-    const opCodes = new Map<string, { nonce: string }>();
+    const opCodes = new Map<string, { nonce: string; stale: number; alt: boolean }>();
     const b64url = (value: unknown): string => Buffer.from(JSON.stringify(value)).toString("base64url");
     const opReady = new Promise<void>((resolveOp) => {
       opServer = createHttpServer((req, res) => {
@@ -2314,7 +2314,17 @@ async function main(): Promise<void> {
           // mangle_nonce: the issued ID token will carry the requested nonce,
           // but the server-side record is corrupted — replay at verification.
           const code = `op-code-${Math.random().toString(36).slice(2)}`;
-          opCodes.set(code, { nonce: url.searchParams.has("mangle_nonce") ? `${nonce}X` : nonce });
+          opCodes.set(code, {
+            nonce: url.searchParams.has("mangle_nonce") ? `${nonce}X` : nonce,
+            // stale_auth_time: simulate an OP-side SSO reuse — the ID token
+            // carries an auth_age this many seconds in the past.
+            stale: url.searchParams.has("stale_auth_time")
+              ? Number(url.searchParams.get("stale_auth_time"))
+              : 0,
+            // alt_identity: a SECOND upstream identity whose
+            // preferred_username collides with an already-provisioned one.
+            alt: url.searchParams.has("alt_identity"),
+          });
           const target = new URL(redirect);
           target.searchParams.set("code", code);
           target.searchParams.set("state", state);
@@ -2348,13 +2358,13 @@ async function main(): Promise<void> {
             const opNow = Math.floor(Date.now() / 1000);
             const claims = {
               iss: OP_BASE,
-              sub: "upstream-sub-42",
+              sub: entry.alt ? "upstream-sub-99" : "upstream-sub-42",
               aud: UPSTREAM_CLIENT_ID,
               exp: opNow + 300,
               iat: opNow,
-              auth_time: opNow,
+              auth_time: opNow - (entry.stale ?? 0),
               nonce: entry.nonce,
-              preferred_username: "upstreamelena",
+              preferred_username: entry.alt ? "Upstreamelena" : "upstreamelena",
             };
             const signingInput = `${b64url({ alg: "RS256", typ: "JWT", kid: OP_KID })}.${b64url(claims)}`;
             const signature = createSign("sha256").update(signingInput).sign(opPrivateKey).toString("base64url");
@@ -2378,12 +2388,16 @@ async function main(): Promise<void> {
     await opReady;
 
     // a) /login redirects to the upstream OP authorize endpoint with the
-    //    confidential client_id, PKCE S256, state and nonce.
+    //    confidential client_id, PKCE S256, state and nonce — and binds the
+    //    state to this browser via the HttpOnly double-submit cookie (v0.6.1
+    //    login-CSRF fix).
     const upLogin = await fetch(`${upstreamBase}/login?next=${encodeURIComponent("/device")}`, {
       redirect: "manual",
     });
     const upAuthorizeUrl = upLogin.headers.get("location") ?? "";
     const upAuthorize = new URL(upAuthorizeUrl);
+    const upLoginCookies = (upLogin.headers.getSetCookie?.() ?? []).map((cookie: string) => cookie.split(";")[0]!);
+    const upStateCookie = upLoginCookies.find((cookie) => cookie.startsWith("cacophony_xstate=")) ?? "";
     check(
       "upstream mode: /login 302 to the OP authorize endpoint (PKCE S256, state, nonce)",
       upLogin.status === 302 &&
@@ -2396,14 +2410,29 @@ async function main(): Promise<void> {
         (upAuthorize.searchParams.get("nonce") ?? "").length > 0,
       `status=${upLogin.status}`,
     );
+    const upLoginRawCookies = upLogin.headers.getSetCookie?.() ?? [];
+    const upStateCookieRaw = upLoginRawCookies.find((cookie: string) => cookie.startsWith("cacophony_xstate=")) ?? "";
+    check(
+      "upstream mode: state is bound to the browser (HttpOnly double-submit cookie, callback-path scoped)",
+      upStateCookie !== "" &&
+        upStateCookieRaw.includes("HttpOnly") &&
+        upStateCookieRaw.includes("Path=/callback/upstream") &&
+        upStateCookieRaw.includes("SameSite=Lax") &&
+        upStateCookie.slice("cacophony_xstate=".length) === upAuthorize.searchParams.get("state"),
+      upStateCookieRaw,
+    );
 
     // b) The OP issues a code back to /callback/upstream; the exchange (Basic
     //    auth + code_verifier) and RS256 ID-token verification establish the
     //    browser session; the actor lands on /device with a valid session.
+    //    The callback is made WITH the state cookie (double-submit).
     const upOpResponse = await fetch(upAuthorizeUrl, { redirect: "manual" });
     const upCallbackUrl = upOpResponse.headers.get("location") ?? "";
     check("upstream OP redirects back with code+state", upOpResponse.status === 302 && upCallbackUrl.includes("/callback/upstream?code="), upCallbackUrl.slice(0, 90));
-    const upCallback = await fetch(upCallbackUrl, { redirect: "manual" });
+    const upCallback = await fetch(upCallbackUrl, {
+      redirect: "manual",
+      headers: { Cookie: upStateCookie },
+    });
     const upCookies = (upCallback.headers.getSetCookie?.() ?? []).map((cookie: string) => cookie.split(";")[0]!);
     check(
       "callback/upstream verifies the RS256 ID token and establishes the web session (302 to next)",
@@ -2426,18 +2455,49 @@ async function main(): Promise<void> {
     });
     check("upstream mode: POST /login (embedded password login) is rejected 400", upPasswordLogin.status === 400);
 
-    // d) Unknown state (CSRF/replay on the callback) is refused.
-    const upBogusState = await fetch(`${upstreamBase}/callback/upstream?code=xx&state=bogus`);
+    // d) Unknown state (CSRF/replay on the callback) is refused — WITH a
+    //    valid state cookie, so the refusal really comes from the state check.
+    const upBogusLogin = await fetch(`${upstreamBase}/login`, { redirect: "manual" });
+    const upBogusCookie = (upBogusLogin.headers.getSetCookie?.() ?? [])
+      .map((cookie: string) => cookie.split(";")[0]!)
+      .find((cookie: string) => cookie.startsWith("cacophony_xstate="));
+    const upBogusState = await fetch(`${upstreamBase}/callback/upstream?code=xx&state=bogus`, {
+      headers: { Cookie: upBogusCookie ?? "" },
+    });
     check("upstream callback with unknown state -> 400", upBogusState.status === 400);
 
-    // e) A nonce mismatch (replayed/forged ID token) is refused.
+    // d2) v0.6.1 login-CSRF negative: the attacker's callback URL (code+state
+    //     from THEIR browser/OP session) replayed in a victim browser that
+    //     has no state cookie must be refused — no session is established.
+    const upCsrfLogin = await fetch(`${upstreamBase}/login?next=${encodeURIComponent("/device")}`, {
+      redirect: "manual",
+    });
+    const upCsrfAuthorizeUrl = upCsrfLogin.headers.get("location") ?? "";
+    const upCsrfOp = await fetch(upCsrfAuthorizeUrl, { redirect: "manual" });
+    const upCsrfCallbackUrl = upCsrfOp.headers.get("location") ?? "";
+    const upCsrfCallback = await fetch(upCsrfCallbackUrl, { redirect: "manual" }); // NO cookie — victim
+    const upCsrfText = await upCsrfCallback.text();
+    check(
+      "login CSRF: attacker's callback URL replayed without the browser's state cookie -> 400, no session",
+      upCsrfCallback.status === 400 && upCsrfText.includes("not bound to this browser"),
+      `status=${upCsrfCallback.status}`,
+    );
+
+    // e) A nonce mismatch (replayed/forged ID token) is refused (with the
+    //    state cookie of that login, so the check reached is the nonce one).
     const upNonceLogin = await fetch(`${upstreamBase}/login?next=${encodeURIComponent("/device")}`, {
       redirect: "manual",
     });
+    const upNonceCookie = (upNonceLogin.headers.getSetCookie?.() ?? [])
+      .map((cookie: string) => cookie.split(";")[0]!)
+      .find((cookie: string) => cookie.startsWith("cacophony_xstate="));
     const upNonceAuthorizeUrl = (upNonceLogin.headers.get("location") ?? "") + "&mangle_nonce=1";
     const upNonceOp = await fetch(upNonceAuthorizeUrl, { redirect: "manual" });
     const upNonceCallbackUrl = upNonceOp.headers.get("location") ?? "";
-    const upNonceCallback = await fetch(upNonceCallbackUrl, { redirect: "manual" });
+    const upNonceCallback = await fetch(upNonceCallbackUrl, {
+      redirect: "manual",
+      headers: { Cookie: upNonceCookie ?? "" },
+    });
     check("upstream ID token with wrong nonce -> 400 (replay rejected)", upNonceCallback.status === 400, `status=${upNonceCallback.status}`);
 
     // f) The account was auto-provisioned from (iss, sub) + preferred_username.
@@ -2454,6 +2514,152 @@ async function main(): Promise<void> {
         upUser?.upstream_iss === OP_BASE &&
         upUser?.upstream_sub === "upstream-sub-42",
       JSON.stringify(upUser ?? null),
+    );
+
+    // g) v0.6.1: prompt / max_age from a /authorize continuation are forwarded
+    //    to the upstream OP (they used to be silently dropped, so a
+    //    re-authentication requirement never reached the party able to fulfill it).
+    const upPromptLogin = await fetch(
+      `${upstreamBase}/login?next=${encodeURIComponent("/authorize?client_id=cacophony-web&prompt=login&max_age=5")}`,
+      { redirect: "manual" },
+    );
+    const upPromptAuthorize = new URL(upPromptLogin.headers.get("location") ?? "");
+    check(
+      "upstream mode: prompt=login + max_age from the /authorize continuation are forwarded to the OP",
+      upPromptLogin.status === 302 &&
+        upPromptAuthorize.searchParams.get("prompt") === "login" &&
+        upPromptAuthorize.searchParams.get("max_age") === "5",
+      upPromptAuthorize.toString().slice(0, 140),
+    );
+
+    // h) v0.6.1: an OP-side SSO reuse (auth_time 3600 s old) must NOT mint
+    //    local freshness. The existing session keeps the UPSTREAM auth_time
+    //    (touchAuthTime with the OP value, not now) and the fresh-auth proof
+    //    cookie is withheld.
+    const upStaleLogin = await fetch(`${upstreamBase}/login?next=${encodeURIComponent("/device")}`, {
+      redirect: "manual",
+    });
+    const upStaleCookies = (upStaleLogin.headers.getSetCookie?.() ?? []).map((cookie: string) => cookie.split(";")[0]!);
+    const upStaleCookie = upStaleCookies.find((cookie) => cookie.startsWith("cacophony_xstate=")) ?? "";
+    const upStaleAuthorizeUrl = `${upStaleLogin.headers.get("location") ?? ""}&stale_auth_time=3600`;
+    const upStaleOp = await fetch(upStaleAuthorizeUrl, { redirect: "manual" });
+    const upStaleCallbackUrl = upStaleOp.headers.get("location") ?? "";
+    // The browser carries the session from the first upstream login (b).
+    const upStaleCallback = await fetch(upStaleCallbackUrl, {
+      redirect: "manual",
+      headers: { Cookie: `${upStaleCookie}; ${upCookies.find((c) => c.startsWith("cacophony_web=")) ?? ""}` },
+    });
+    const upStaleSetCookies = upStaleCallback.headers.getSetCookie?.() ?? [];
+    const smokeNow = Math.floor(Date.now() / 1000);
+    const upDb2 = new DatabaseSync(join(dataDir3, "cacophony.db"), { readOnly: true });
+    const upAuthTime = upDb2
+      .prepare("SELECT auth_time FROM web_sessions WHERE user_id = (SELECT id FROM users WHERE username = 'upstreamelena')")
+      .get() as { auth_time: number } | undefined;
+    upDb2.close();
+    check(
+      "upstream SSO reuse: web_sessions.auth_time keeps the UPSTREAM auth_time (now-3600, not now)",
+      upStaleCallback.status === 302 && upAuthTime !== undefined && smokeNow - upAuthTime.auth_time >= 3500,
+      `status=${upStaleCallback.status} auth_time=${upAuthTime?.auth_time} now=${smokeNow}`,
+    );
+    check(
+      "upstream SSO reuse: the prompt=login proof cookie (cacophony_xauth_ok) is withheld",
+      !upStaleSetCookies.some((cookie) => cookie.startsWith("cacophony_xauth_ok=")),
+      JSON.stringify(upStaleSetCookies.map((c) => c.split(";")[0])),
+    );
+
+    // i) v0.6.1: prompt=login must actually be honored by the OP — a stale
+    //    upstream authentication while prompt=login was requested refuses the
+    //    whole login (no session mutation, no proof cookie).
+    const upRefuseLogin = await fetch(
+      `${upstreamBase}/login?next=${encodeURIComponent("/authorize?client_id=cacophony-web&prompt=login")}`,
+      { redirect: "manual" },
+    );
+    const upRefuseCookie = (upRefuseLogin.headers.getSetCookie?.() ?? [])
+      .map((cookie: string) => cookie.split(";")[0]!)
+      .find((cookie) => cookie.startsWith("cacophony_xstate=")) ?? "";
+    const upRefuseAuthorizeUrl = `${upRefuseLogin.headers.get("location") ?? ""}&stale_auth_time=3600`;
+    const upRefuseOp = await fetch(upRefuseAuthorizeUrl, { redirect: "manual" });
+    const upRefuseCallbackUrl = upRefuseOp.headers.get("location") ?? "";
+    const upRefuseCallback = await fetch(upRefuseCallbackUrl, {
+      redirect: "manual",
+      headers: { Cookie: upRefuseCookie },
+    });
+    const upRefuseText = await upRefuseCallback.text();
+    check(
+      "upstream mode: prompt=login + stale OP auth_time -> login refused (400), no session minted",
+      upRefuseCallback.status === 400 && upRefuseText.includes("did not re-authenticate"),
+      `status=${upRefuseCallback.status}`,
+    );
+
+    // j) v0.6.1: a second identity whose preferred_username is already taken
+    //    falls back to the deterministic up-<hash> localpart instead of 403ing
+    //    the very first login with no recourse.
+    const upFallbackLogin = await fetch(`${upstreamBase}/login?next=${encodeURIComponent("/device")}`, {
+      redirect: "manual",
+    });
+    const upFallbackCookie = (upFallbackLogin.headers.getSetCookie?.() ?? [])
+      .map((cookie: string) => cookie.split(";")[0]!)
+      .find((cookie: string) => cookie.startsWith("cacophony_xstate=")) ?? "";
+    const upFallbackAuthorizeUrl = `${upFallbackLogin.headers.get("location") ?? ""}&alt_identity=1`;
+    const upFallbackOp = await fetch(upFallbackAuthorizeUrl, { redirect: "manual" });
+    const upFallbackCallback = await fetch(upFallbackOp.headers.get("location") ?? "", {
+      redirect: "manual",
+      headers: { Cookie: upFallbackCookie },
+    });
+    const upFallbackDb = new DatabaseSync(join(dataDir3, "cacophony.db"), { readOnly: true });
+    const upFallbackUser = upFallbackDb
+      .prepare("SELECT username, upstream_sub FROM users WHERE upstream_sub = 'upstream-sub-99'")
+      .get() as { username: string; upstream_sub: string } | undefined;
+    upFallbackDb.close();
+    check(
+      "upstream auto-provision: taken preferred_username falls back to the up-<hash> localpart (no 403)",
+      upFallbackCallback.status === 302 &&
+        upFallbackUser !== undefined &&
+        /^up-[0-9a-f]{12}$/.test(upFallbackUser.username),
+      `status=${upFallbackCallback.status} user=${JSON.stringify(upFallbackUser ?? null)}`,
+    );
+
+    // k) v0.6.1: the `account bind-upstream` CLI makes provision="existing"
+    //    operable — it creates (or binds) the account offline; re-binding the
+    //    same identity elsewhere is refused.
+    const bindCliEnv = {
+      ...child3Env,
+      CACOPHONY_DATA: dataDir3,
+      CACOPHONY_PORT: String(port3),
+      CACOPHONY_DOMAIN: "upstream.test",
+      CACOPHONY_UPSTREAM_IDP_ISSUER: OP_BASE,
+      CACOPHONY_UPSTREAM_IDP_CLIENT_ID: UPSTREAM_CLIENT_ID,
+      CACOPHONY_UPSTREAM_IDP_CLIENT_SECRET: UPSTREAM_CLIENT_SECRET,
+    };
+    const bindCli = spawnSync("npx", ["tsx", "src/index.ts", "account", "bind-upstream", "clara", OP_BASE, "upstream-sub-777"], {
+      cwd: join(import.meta.dirname, ".."),
+      env: bindCliEnv,
+      encoding: "utf8",
+      timeout: 60000,
+    });
+    check(
+      "CLI: account bind-upstream creates the upstream-bound account (exit 0)",
+      bindCli.status === 0 && (bindCli.stdout ?? "").includes("is now bound"),
+      `exit=${bindCli.status} out=${(bindCli.stdout ?? "").trim().slice(0, 120)} err=${(bindCli.stderr ?? "").trim().slice(0, 200)}`,
+    );
+    const bindDupCli = spawnSync("npx", ["tsx", "src/index.ts", "account", "bind-upstream", "elsewhere", OP_BASE, "upstream-sub-777"], {
+      cwd: join(import.meta.dirname, ".."),
+      env: bindCliEnv,
+      encoding: "utf8",
+      timeout: 60000,
+    });
+    const bindCliDb = new DatabaseSync(join(dataDir3, "cacophony.db"), { readOnly: true });
+    const bindCliUser = bindCliDb
+      .prepare("SELECT username, password, upstream_iss, upstream_sub FROM users WHERE username = 'clara'")
+      .get() as { username: string; password: string | null; upstream_iss: string | null; upstream_sub: string | null } | undefined;
+    bindCliDb.close();
+    check(
+      "CLI: the binding lands in users (password-less) and a duplicate bind is refused (exit 1)",
+      bindCliUser?.password === null &&
+        bindCliUser?.upstream_iss === OP_BASE &&
+        bindCliUser?.upstream_sub === "upstream-sub-777" &&
+        bindDupCli.status === 1,
+      `exit=${bindDupCli.status} err=${(bindDupCli.stderr ?? "").trim().slice(0, 160)}`,
     );
 
     // --- v0.6.0: periodic device-grant sweeper ---------------------------------------
@@ -2552,6 +2758,83 @@ async function main(): Promise<void> {
         remaining.some((row) => row.device_code_hash === "aa-kept-in-grace" && row.hsat === "RAW-HSAT-KEPT") &&
         remaining.some((row) => row.device_code_hash === "dd-still-live"),
       `swept=${swept} remaining=${JSON.stringify(remaining)}`,
+    );
+
+    // --- v0.6.1: JSON->SQLite migration is per-file transactional (unit) -----------
+    // users.json + web_sessions.json + device_grants.json import fine while
+    // resources.json is corrupt: the three land in the db (renamed), the
+    // corrupt one does not; NO json_import_done flag is set, so the next open
+    // retries ONLY the failed file; once fixed, it imports and the flag lands.
+    // The pre-v0.6.1 bug: the corrupt file's half-inserted rows stayed AND the
+    // done flag went in anyway — the file was never retried.
+    const unitMigDir = join(dataDir, "unit-mig");
+    mkdirSync(unitMigDir, { recursive: true });
+    const unitMigNow = Math.floor(Date.now() / 1000);
+    writeFileSync(join(unitMigDir, "users.json"), JSON.stringify({
+      version: 1,
+      users: [{ id: "u-mig-1", username: "migelena", password: await hashPassword("mig-pass"), createdAt: unitMigNow, grants: {} }],
+    }));
+    writeFileSync(join(unitMigDir, "web_sessions.json"), JSON.stringify([
+      { sid: "mig-sid-1", userId: "u-mig-1", fid: "migelena@cacophony.test", authTime: unitMigNow, createdAt: unitMigNow, expiresAt: unitMigNow + 3600, csrfSecret: "k" },
+    ]));
+    writeFileSync(join(unitMigDir, "device_grants.json"), JSON.stringify([
+      { deviceCodeHash: "mig-hash-1", userCode: "ABCD1234", state: "pending", userId: "", fid: "", hsat: null, interval: 5, nextPollAt: unitMigNow, expiresAt: unitMigNow + 600 },
+    ]));
+    writeFileSync(join(unitMigDir, "resources.json"), "{not valid json");
+    const migStore1 = new Store(unitMigDir);
+    migStore1.db.close();
+    const migDb1 = new DatabaseSync(join(unitMigDir, "cacophony.db"), { readOnly: true });
+    const migCounts1 = {
+      users: (migDb1.prepare("SELECT COUNT(*) AS n FROM users").get() as { n: number }).n,
+      webSessions: (migDb1.prepare("SELECT COUNT(*) AS n FROM web_sessions").get() as { n: number }).n,
+      deviceGrants: (migDb1.prepare("SELECT COUNT(*) AS n FROM device_grants").get() as { n: number }).n,
+      resources: (migDb1.prepare("SELECT COUNT(*) AS n FROM resources").get() as { n: number }).n,
+      doneFlag: migDb1.prepare("SELECT value FROM meta WHERE key = 'json_import_done'").get() !== undefined,
+    };
+    migDb1.close();
+    check(
+      "migration: users/web_sessions/device_grants import while a corrupt resources.json does not (no done flag)",
+      migCounts1.users === 1 &&
+        migCounts1.webSessions === 1 &&
+        migCounts1.deviceGrants === 1 &&
+        migCounts1.resources === 0 &&
+        !migCounts1.doneFlag &&
+        existsSync(join(unitMigDir, "users.json.imported")) &&
+        existsSync(join(unitMigDir, "web_sessions.json.imported")) &&
+        existsSync(join(unitMigDir, "device_grants.json.imported")) &&
+        existsSync(join(unitMigDir, "resources.json")) &&
+        !existsSync(join(unitMigDir, "users.json")),
+      JSON.stringify(migCounts1),
+    );
+    // Second open retries only the still-corrupt file; nothing duplicates.
+    const migStore2 = new Store(unitMigDir);
+    migStore2.db.close();
+    const migDb2 = new DatabaseSync(join(unitMigDir, "cacophony.db"), { readOnly: true });
+    const migUsersAfterRetry = (migDb2.prepare("SELECT COUNT(*) AS n FROM users").get() as { n: number }).n;
+    const migDone2 = migDb2.prepare("SELECT value FROM meta WHERE key = 'json_import_done'").get() !== undefined;
+    migDb2.close();
+    check(
+      "migration: retry after failure re-imports nothing new and the done flag is still withheld",
+      migUsersAfterRetry === 1 && !migDone2 && existsSync(join(unitMigDir, "resources.json")),
+      `users=${migUsersAfterRetry} done=${migDone2}`,
+    );
+    // Third open with the file repaired: it imports, and the flag lands.
+    writeFileSync(join(unitMigDir, "resources.json"), JSON.stringify([
+      { rid: "mig-rid-1", sha256: "00".repeat(32), size: 6, ownerFid: "migelena@cacophony.test", createdAt: unitMigNow, access: { private: false }, contentType: "text/plain" },
+    ]));
+    const migStore3 = new Store(unitMigDir);
+    migStore3.db.close();
+    const migDb3 = new DatabaseSync(join(unitMigDir, "cacophony.db"), { readOnly: true });
+    const migFinal = {
+      users: (migDb3.prepare("SELECT COUNT(*) AS n FROM users").get() as { n: number }).n,
+      resources: (migDb3.prepare("SELECT COUNT(*) AS n FROM resources").get() as { n: number }).n,
+      done: migDb3.prepare("SELECT value FROM meta WHERE key = 'json_import_done'").get() as { value: string } | undefined,
+    };
+    migDb3.close();
+    check(
+      "migration: repaired file imports on the next boot and json_import_done finally lands (no duplicates)",
+      migFinal.users === 1 && migFinal.resources === 1 && migFinal.done?.value === "1" && existsSync(join(unitMigDir, "resources.json.imported")),
+      JSON.stringify(migFinal),
     );
 
     console.log(`\nresult: ${passed} passed, ${failed} failed\n`);

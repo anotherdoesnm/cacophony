@@ -141,6 +141,11 @@ export class Store {
    * record of a completed import AND a legacy file exists. Imported files are
    * renamed to <name>.json.imported so the import is idempotent and operators
    * keep the pre-migration copy for forensics.
+   *
+   * v0.6.1: each file imports inside its own transaction — a failing file
+   * rolls back every row it had inserted, is NOT renamed and does NOT set the
+   * json_import_done flag, so the next boot retries it (successfully imported
+   * files are already renamed away and are not re-imported).
    */
   private migrateLegacyJson(dataDir: string): void {
     const importedFlag =
@@ -320,18 +325,37 @@ export class Store {
     ];
 
     let imported = 0;
+    let failed = 0;
     for (const { file, import: runImport } of importers) {
       const path = join(dataDir, file);
       if (!existsSync(path)) continue;
       try {
         const payload = JSON.parse(readFileSync(path, "utf-8") as string) as unknown;
-        runImport(payload);
+        // Per-file transaction (v0.6.1): a failure must not leave half of the
+        // file's rows behind while the done flag blocks the retry.
+        this.db.exec("BEGIN");
+        try {
+          runImport(payload);
+          this.db.exec("COMMIT");
+        } catch (error) {
+          this.db.exec("ROLLBACK");
+          throw error;
+        }
         renameSync(path, `${path}.imported`);
         imported += 1;
         console.log(`[storage] imported ${file} into cacophony.db (renamed to ${file}.imported)`);
       } catch (error) {
-        console.error(`[storage] could not import ${file}:`, error);
+        failed += 1;
+        console.error(`[storage] could not import ${file} (rows rolled back, will retry next boot):`, error);
       }
+    }
+    if (failed > 0) {
+      // No done flag while any legacy file failed: the next boot retries just
+      // the failed file(s); the succeeded ones are renamed and gone.
+      console.error(
+        `[storage] ${failed} legacy JSON file(s) failed to import — json_import_done NOT set`,
+      );
+      return;
     }
     this.db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('json_import_done', ?)").run(
       String(imported),

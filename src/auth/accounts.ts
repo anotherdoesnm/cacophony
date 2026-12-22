@@ -217,6 +217,39 @@ export class UserStore {
     return record;
   }
 
+  /** Bind an account to an upstream identity — the CLI path (v0.6.1) that
+   * makes `provision = "existing"` operable: the named account either exists
+   * locally (gets the binding, keeping its password) or is created
+   * password-less. Refuses to re-bind an already-bound account or to duplicate
+   * an (iss, sub) another account already holds. */
+  bindUpstream(username: string, upstreamIss: string, upstreamSub: string): UserRecord {
+    const normalized = username.toLowerCase();
+    if (!USERNAME_PATTERN.test(normalized)) {
+      throw new AuthenticationError(
+        `username must match ${USERNAME_PATTERN.source} (FID localpart rules, spec §3.1)`,
+      );
+    }
+    const holder = this.findByUpstream(upstreamIss, upstreamSub);
+    if (holder) {
+      throw new AuthenticationError(
+        `the identity (${upstreamIss}, ${upstreamSub}) is already bound to "${holder.username}"`,
+      );
+    }
+    const existing = this.findByUsername(normalized);
+    if (existing) {
+      if (existing.upstreamIss !== undefined || existing.upstreamSub !== undefined) {
+        throw new AuthenticationError(
+          `account "${normalized}" is already bound to (${existing.upstreamIss}, ${existing.upstreamSub})`,
+        );
+      }
+      this.db
+        .prepare("UPDATE users SET upstream_iss = ?, upstream_sub = ? WHERE id = ?")
+        .run(upstreamIss, upstreamSub, existing.id);
+      return { ...existing, upstreamIss, upstreamSub };
+    }
+    return this.createUpstreamUser(normalized, upstreamIss, upstreamSub);
+  }
+
   private insertUser(record: UserRecord): void {
     this.db
       .prepare(

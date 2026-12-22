@@ -24,11 +24,17 @@ import { oidcProvider } from "./oidc/provider.js";
 import { SensitiveNonceStore, makeSensitiveValidator } from "./oidc/sensitive.js";
 import { UpstreamIdp } from "./oidc/upstream.js";
 import { Store } from "./storage/db.js";
+import { runAccountCli } from "./cli.js";
 import { VERSION } from "./version.js";
 import { resolve } from "node:path";
 import { mkdirSync, chmodSync } from "node:fs";
 
 async function main(): Promise<void> {
+  // Operator CLI (v0.6.1): `npm start -- account bind-upstream ...` runs
+  // offline against the same data dir/config and exits — no server starts.
+  if (process.argv.length > 2 && process.argv[2] === "account") {
+    process.exit(await runAccountCli(process.argv.slice(2)));
+  }
   const config = loadConfig();
   const dataDir = resolve(config.server.data_dir);
   // The data dir holds private key material, HSATs and password hashes:

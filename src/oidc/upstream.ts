@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import type { Context } from "hono";
-import { createHash, createPublicKey, randomBytes, verify as nodeVerify, constants } from "node:crypto";
+import { createHash, createPublicKey, randomBytes, timingSafeEqual, verify as nodeVerify, constants } from "node:crypto";
 import type { JsonWebKey } from "node:crypto";
 import type { CacophonyConfig, UpstreamIdpConfig } from "../config.js";
 import type { UserStore } from "../auth/accounts.js";
@@ -21,13 +21,24 @@ import { VERSION } from "../version.js";
  * Flow (Authorization Code + PKCE S256, OIDC Core §3.1.2/§3.1.3):
  *   GET  /login                → 302 to the upstream OP's authorization
  *                                 endpoint (state + nonce + PKCE, single-use,
- *                                 short-lived server-side record)
- *   GET  /callback/upstream     → validate state, exchange the code with
- *                                 client credentials, verify the ID token
- *                                 against the upstream JWKS (iss, aud, exp,
- *                                 iat, nonce, sub), map/provision the local
+ *                                 short-lived server-side record; the state is
+ *                                 additionally bound to THIS browser via an
+ *                                 HttpOnly double-submit cookie — v0.6.1,
+ *                                 closes login CSRF). `prompt` / `max_age`
+ *                                 from a `/authorize?...` continuation are
+ *                                 forwarded to the OP so re-authentication
+ *                                 actually happens (v0.6.1).
+ *   GET  /callback/upstream     → validate the state binding, exchange the
+ *                                 code with client credentials, verify the ID
+ *                                 token against the upstream JWKS (iss, aud,
+ *                                 exp, iat, nonce, sub), map/provision the local
  *                                 account, establish the browser session and
- *                                 continue to `next`.
+ *                                 continue to `next`. The session keeps the
+ *                                 UPSTREAM auth_time (not the callback's wall
+ *                                 clock), and the fresh-auth proof cookie for
+ *                                 /authorize is set only when the upstream
+ *                                 authentication itself is fresh (v0.6.1 — an
+ *                                 OP-side SSO reuse must not mint freshness).
  *   POST /login                → rejected: with an upstream IdP configured the
  *                                 embedded password login is disabled.
  *
@@ -40,6 +51,17 @@ import { VERSION } from "../version.js";
 
 const PENDING_LOGIN_TTL_S = 600;
 const DISCOVERY_TTL_S = 3600;
+
+/** HttpOnly double-submit cookie that binds `state` to the browser that
+ * started the login (v0.6.1 — login CSRF fix). Path-scoped to the callback
+ * so it is not even sent anywhere else. */
+const STATE_COOKIE = "cacophony_xstate";
+
+/** An upstream authentication counts as "fresh" (able to satisfy
+ * prompt=login / max_age at /authorize) only if the OP's auth_time is within
+ * this window (v0.6.1). Generous enough for OP processing latency + clock
+ * skew, far too small for a re-used SSO session to slip through. */
+const FRESH_AUTH_WINDOW_S = 120;
 
 /** Asymmetric JOSE algorithms accepted from the upstream OP. */
 const ALLOWED_ALGS = new Set([
@@ -70,6 +92,10 @@ interface PendingLogin {
   codeVerifier: string;
   next: string;
   expiresAt: number;
+  /** prompt forwarded from a /authorize?... continuation ("login" etc.). */
+  requiredPrompt?: string;
+  /** max_age forwarded from a /authorize?... continuation, seconds. */
+  requiredMaxAge?: number;
 }
 
 export class UpstreamError extends Error {
@@ -342,7 +368,29 @@ export class UpstreamIdp {
     const codeVerifier = randomBytes(48).toString("base64url");
     const codeChallenge = createHash("sha256").update(codeVerifier, "ascii").digest("base64url");
     const now = Math.floor(Date.now() / 1000);
-    this.pending.set(state, { state, nonce, codeVerifier, next: nextParam, expiresAt: now + PENDING_LOGIN_TTL_S });
+    // v0.6.1: when the login continues an /authorize request, forward its
+    // prompt / max_age to the OP so the requested re-authentication actually
+    // happens there (they used to be silently dropped).
+    let requiredPrompt: string | undefined;
+    let requiredMaxAge: number | undefined;
+    if (nextParam.startsWith("/authorize?")) {
+      const continuation = new URLSearchParams(nextParam.slice("/authorize?".length));
+      const prompt = continuation.get("prompt") ?? undefined;
+      if (prompt !== undefined && ["login", "consent", "none", "select_account"].includes(prompt)) {
+        requiredPrompt = prompt;
+      }
+      const maxAge = continuation.get("max_age") ?? "";
+      if (/^\d+$/.test(maxAge)) requiredMaxAge = Number(maxAge);
+    }
+    this.pending.set(state, {
+      state,
+      nonce,
+      codeVerifier,
+      next: nextParam,
+      expiresAt: now + PENDING_LOGIN_TTL_S,
+      ...(requiredPrompt !== undefined ? { requiredPrompt } : {}),
+      ...(requiredMaxAge !== undefined ? { requiredMaxAge } : {}),
+    });
     // Piggyback cleanup on every new login.
     for (const [key, entry] of this.pending) {
       if (entry.expiresAt <= now) this.pending.delete(key);
@@ -357,8 +405,27 @@ export class UpstreamIdp {
     url.searchParams.set("nonce", nonce);
     url.searchParams.set("code_challenge", codeChallenge);
     url.searchParams.set("code_challenge_method", "S256");
+    if (requiredPrompt !== undefined) url.searchParams.set("prompt", requiredPrompt);
+    if (requiredMaxAge !== undefined) url.searchParams.set("max_age", String(requiredMaxAge));
     this.events.publish({ kind: "auth.upstream.redirect", fid: "" });
+    // v0.6.1 (login CSRF): bind state to THIS browser. The callback only
+    // accepts a state whose value the same browser carries in this HttpOnly
+    // cookie — an attacker who completes the OP leg themselves and hands the
+    // callback URL to a victim gets rejected.
+    setCookie(c, STATE_COOKIE, state, {
+      maxAge: PENDING_LOGIN_TTL_S,
+      secure: this.useSecureCookies(),
+      path: "/callback/upstream",
+    });
     return c.redirect(url.toString());
+  }
+
+  private useSecureCookies(): boolean {
+    return this.config.auth.secure_cookies === true
+      ? true
+      : this.config.auth.secure_cookies === false
+        ? false
+        : this.config.oidc.issuer.startsWith("https://");
   }
 
   /** GET /callback/upstream: complete the code exchange and log the actor in. */
@@ -374,6 +441,14 @@ export class UpstreamIdp {
     if (!code || !state) {
       return badRequest("Missing code/state from the upstream IdP.");
     }
+    // v0.6.1 (login CSRF): the state must come back from the SAME browser that
+    // started the login. Double-submit against the HttpOnly cookie set on
+    // redirect; consume the cookie on every outcome either way.
+    const cookieState = extractCookie(c.req.header("Cookie") ?? "", STATE_COOKIE);
+    setCookie(c, STATE_COOKIE, "", { maxAge: 0, secure: this.useSecureCookies(), path: "/callback/upstream" });
+    if (!cookieState || !statesEqual(cookieState, state)) {
+      return badRequest("The login state is not bound to this browser — start again at /login.");
+    }
     const login = this.pending.get(state);
     this.pending.delete(state); // single use regardless of outcome
     if (!login || login.expiresAt <= Math.floor(Date.now() / 1000)) {
@@ -383,6 +458,31 @@ export class UpstreamIdp {
     const tokens = await this.exchangeCode(code, login.codeVerifier);
     const claims = await this.verifyIdToken(tokens.id_token, login.nonce);
 
+    // auth_time from the upstream ID token (else iat) — max_age checks at
+    // /authorize judge freshness from the upstream authentication, never
+    // from this callback's wall clock (v0.6.1).
+    const now = Math.floor(Date.now() / 1000);
+    const authTime = typeof claims["auth_time"] === "number"
+      ? claims["auth_time"]
+      : typeof claims["iat"] === "number"
+        ? claims["iat"]
+        : now;
+    const freshUpstreamAuth = now - authTime <= FRESH_AUTH_WINDOW_S;
+
+    // v0.6.1: if this login was started to satisfy prompt=login / max_age,
+    // the OP must actually have (re-)authenticated freshly. An OP-side SSO
+    // reuse used to sail through and mint a fresh-looking local auth_time.
+    if (login.requiredPrompt === "login" && !freshUpstreamAuth) {
+      return badRequest(
+        "The upstream IdP did not re-authenticate this user (prompt=login was requested) — the login was not completed. Start again at /login.",
+      );
+    }
+    if (login.requiredMaxAge !== undefined && now - authTime > login.requiredMaxAge) {
+      return badRequest(
+        `The upstream authentication is older than the requested max_age=${login.requiredMaxAge} — the login was not completed. Start again at /login.`,
+      );
+    }
+
     // --- account mapping: (iss, sub) first, then provisioning ---------------
     const iss = this.cfg.issuer;
     const sub = String(claims["sub"]);
@@ -390,23 +490,34 @@ export class UpstreamIdp {
     if (!user) {
       const preferred = typeof claims["preferred_username"] === "string" ? claims["preferred_username"] : "";
       const candidate = preferred.toLowerCase();
-      const localpart = LOCALPART_PATTERN.test(candidate) ? candidate : fallbackLocalpart(iss, sub);
-      const clash = this.users.findByUsername(localpart);
-      if (this.cfg.provision === "auto" && !clash) {
+      const fallback = fallbackLocalpart(iss, sub);
+      // v0.6.1: prefer the preferred_username localpart, fall back to the
+      // deterministic up-<hash> one when it is taken or invalid — a clash used
+      // to 403 the very first login of the identity with no recourse.
+      let localpart = LOCALPART_PATTERN.test(candidate) ? candidate : "";
+      if (localpart === "" || this.users.findByUsername(localpart)) localpart = fallback;
+      const fallbackTaken = this.users.findByUsername(fallback) !== undefined;
+      if (this.cfg.provision === "auto" && !fallbackTaken) {
         user = this.users.createUpstreamUser(localpart, iss, sub, {
           displayName: typeof claims["name"] === "string" ? claims["name"] : undefined,
         });
         this.events.publish({ kind: "auth.upstream.provisioned", fid: `${localpart}@${this.config.server.domain}` });
       } else {
-        const clashReason =
-          this.cfg.provision === "auto" && clash
-            ? ` and the username <code>${escapeHtml(localpart)}</code> is already taken`
+        // Show (iss, sub) so the operator can bind the account with the
+        // `account bind-upstream` CLI — provision="existing" has no other
+        // way to create the binding.
+        const reason = fallbackTaken
+          ? ` and the deterministic fallback <code>${escapeHtml(fallback)}</code> is also taken`
+          : this.cfg.provision === "auto" && this.users.findByUsername(localpart)
+            ? `; the username <code>${escapeHtml(localpart)}</code> is already taken`
             : "";
         return c.html(
           page(
             "No matching account",
             `<h1>No matching account</h1>` +
-              `<p>No local account is bound to this upstream identity${clashReason}.</p>`,
+              `<p>No local account is bound to this upstream identity${reason}.</p>` +
+              `<p>Upstream identity: <code>iss=${escapeHtml(iss)}</code> <code>sub=${escapeHtml(sub)}</code></p>` +
+              `<p>An operator can bind it: <code>npm start -- account bind-upstream &lt;username&gt; &lt;iss&gt; &lt;sub&gt;</code>.</p>`,
           ),
           403,
         );
@@ -417,20 +528,13 @@ export class UpstreamIdp {
     const fid = this.users.fid(user, this.config.server.domain);
     const sid = extractCookie(c.req.header("Cookie") ?? "", SESSION_COOKIE);
     const existingSession = sid !== undefined ? this.webSessions.get(sid) : null;
-    // auth_time from the upstream ID token (else iat) — max_age checks at
-    // /authorize judge freshness from the upstream authentication.
-    const authTime = typeof claims["auth_time"] === "number"
-      ? claims["auth_time"]
-      : typeof claims["iat"] === "number"
-        ? claims["iat"]
-        : Math.floor(Date.now() / 1000);
-    const secure = this.config.auth.secure_cookies === true
-      ? true
-      : this.config.auth.secure_cookies === false
-        ? false
-        : this.config.oidc.issuer.startsWith("https://");
+    const secure = this.useSecureCookies();
     if (existingSession !== null && existingSession.userId === user.id) {
-      this.webSessions.touchAuthTime(sid!);
+      // v0.6.1: record the UPSTREAM auth_time — SSO reuse at the OP does not
+      // refresh it, so the local session must not claim newer authentication
+      // than the OP actually performed (it may be older than the current
+      // local value: that is correct, freshness tracks the OP).
+      this.webSessions.touchAuthTime(sid!, authTime);
     } else {
       if (sid !== undefined) this.webSessions.destroy(sid);
       const created = this.webSessions.create(user.id, fid, { authTime });
@@ -440,8 +544,12 @@ export class UpstreamIdp {
       });
     }
     // Proof for GET /authorize that an interactive login just completed
-    // (satisfies prompt=login once; consumed there).
-    setCookie(c, "cacophony_xauth_ok", "1", { maxAge: 60, secure });
+    // (satisfies prompt=login once; consumed there). v0.6.1: only set when the
+    // upstream authentication itself is fresh — an OP SSO reuse with an
+    // hour-old auth_time must not satisfy a prompt=login / max_age check.
+    if (freshUpstreamAuth) {
+      setCookie(c, "cacophony_xauth_ok", "1", { maxAge: 60, secure });
+    }
     this.events.publish({ kind: "auth.login.succeeded", fid });
     return c.redirect(login.next);
   }
@@ -457,13 +565,20 @@ function extractCookie(header: string, name: string): string | undefined {
   return undefined;
 }
 
+/** Timing-safe state comparison (both sides are same-length base64url). */
+function statesEqual(cookieState: string, queryState: string): boolean {
+  const a = Buffer.from(cookieState);
+  const b = Buffer.from(queryState);
+  return a.length === b.length && a.length > 0 && timingSafeEqual(a, b);
+}
+
 function setCookie(
   c: Context,
   name: string,
   value: string,
-  attrs: { maxAge?: number; httpOnly?: boolean; secure: boolean },
+  attrs: { maxAge?: number; httpOnly?: boolean; secure: boolean; path?: string },
 ): void {
-  const parts = [`${name}=${value}`, "Path=/", "SameSite=Lax"];
+  const parts = [`${name}=${value}`, `Path=${attrs.path ?? "/"}`, "SameSite=Lax"];
   if (attrs.httpOnly !== false) parts.push("HttpOnly");
   if (attrs.secure) parts.push("Secure");
   if (attrs.maxAge !== undefined) parts.push(`Max-Age=${attrs.maxAge}`);

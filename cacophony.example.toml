@@ -84,8 +84,12 @@ secure_cookies = "auto"
 #scopes = "openid profile"
 # Token endpoint auth: client_secret_basic (default) | client_secret_post | none
 #auth_method = "client_secret_basic"
-# Provisioning on first login: "auto" (default) creates the account when the
-# derived localpart is free; "existing" allows only pre-bound accounts.
+# Provisioning on first login: "auto" (default) creates the account from the
+# preferred_username localpart (falling back to a deterministic up-<hash>
+# localpart when it is taken — an existing local account is never taken
+# over); "existing" allows only pre-bound accounts, created offline with:
+#   npm start -- account bind-upstream <username> <issuer> <sub>
+# (the 403 "No matching account" page shows the iss/sub to use).
 #provision = "auto"
 # Allow a plain-http issuer — dev/test only (loopback issuers are always
 # allowed). Production upstream IdPs must be https.

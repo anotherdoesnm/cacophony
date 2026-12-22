@@ -19,7 +19,7 @@ roadmap; josata targets the same spec).
 The name: polyphony is many voices agreeing; cacophony is your own noise in
 the mix. Your home, your rules, your noise.
 
-> **Status: v0.6.0, milestone M1 done (+ two bugfix rounds) + the M2 slices:
+> **Status: v0.6.1, milestone M1 done (+ three bugfix rounds) + the M2 slices:
 > outbound s2s federation, device authorization flow, SQLite metadata,
 > upstream external IdP mode.** Multi-account capable but still single-tenant
 > oriented, not audited, spec is a beta and will change. Do not feed it your
@@ -140,7 +140,7 @@ the RFC 8628 grant at `/token` (spec: "a custom device authorization flow is
 used") — but the standard `device_authorization_endpoint` discovery field
 points clients at `/.p2/core/v1/device/authorize`.
 
-## Upstream external IdP login in one minute (M2, v0.6.0)
+## Upstream external IdP login in one minute (M2, v0.6.0; hardened v0.6.1)
 
 ```text
 the operator wants a REAL IdP (Keycloak, Authelia, …) for human logins
@@ -150,19 +150,37 @@ the operator wants a REAL IdP (Keycloak, Authelia, …) for human logins
        client_id         = "cacophony"
        client_secret     = "…"          # auth_method = client_secret_basic
   └─ GET  /login          → 302 to the OP authorize endpoint
-       (state + nonce + PKCE S256, single-use server-side record)
+       (state + nonce + PKCE S256, single-use server-side record; the
+       state is double-submit-bound to this browser via an HttpOnly
+       cookie — an attacker's callback URL dies in the victim's browser).
+       prompt / max_age from a /authorize continuation are forwarded to
+       the OP so re-authentication actually happens there.
   └─ GET  /callback/upstream?code&state
+       → state checked against the browser's cookie (login CSRF)
        → token exchange (Basic auth + code_verifier)
        → ID token verified against the OP JWKS: signature, iss, aud,
          exp, iat, nonce (replay), sub
        → account bound to (iss, sub); first login provisions it with
-         the preferred_username localpart (never steals an existing one)
-       → browser session established → 302 to `next`
+         the preferred_username localpart, falling back to up-<hash>
+         when taken (never steals an existing one)
+       → browser session established with the UPSTREAM auth_time —
+         an OP-side SSO reuse does not mint local freshness, and the
+         prompt=login proof cookie is set only for a fresh OP auth
+       → 302 to `next`
   └─ POST /login → 400: the embedded password login is OFF in this mode
 ```
 
 The (iss, sub) binding is the SCIM §6.2.1 externalId direction; when SCIM
 lands, the same pair becomes the provisioning anchor.
+
+`provision = "existing"` (no auto-provisioning) is operated via the CLI —
+the 403 "No matching account" page shows the (iss, sub) to bind:
+
+```sh
+npm start -- account bind-upstream alice https://idp.example.com <sub>
+# binds the existing local account alice (password kept), or creates
+# the password-less account if it does not exist yet
+```
 
 ## Quickstart
 
@@ -170,7 +188,7 @@ lands, the same pair becomes the provisioning anchor.
 npm install
 cp cacophony.example.toml cacophony.toml   # edit domain/public_base_url/credentials
 npm run dev                                # serves http://127.0.0.1:8477
-npm run smoke                              # 160-check end-to-end beta.16 conformance test
+npm run smoke                              # 172-check end-to-end beta.16 conformance test
 ```
 
 Bootstrap the first account on an empty data dir:
@@ -300,8 +318,40 @@ must not force the other. Blob storage stays content-addressed.
 - **Profiles**: §3.4 profile IDs have no routes in any implementation yet —
   tracked as an open question, not scheduled.
 
-## Design notes / known limitations (v0.6.0)
+## Design notes / known limitations (v0.6.1)
 
+- **v0.6.1 bugfix round** (external review of v0.6.0, all regression-tested;
+  160 checks kept green + 12 new):
+  - **Login CSRF in upstream mode was possible.** `state` lived only in a
+    server-side record, so an attacker could complete the OP leg themselves,
+    intercept the callback URL and hand it to a victim — logging the victim
+    into the attacker's account. The state is now bound to the browser via an
+    HttpOnly double-submit cookie (path-scoped to `/callback/upstream`,
+    single-use); the callback refuses any state the same browser did not
+    start. Negative smoke test included.
+  - **`prompt=login` / `max_age` were unenforceable in upstream mode.** They
+    were not forwarded to the OP, and the callback stamped the local
+    `auth_time` with `now` on SSO reuse plus set the re-auth proof cookie
+    unconditionally — so a sensitive-action proof got fresh `auth_time`
+    without fresh authentication. Now: prompt/max_age from the `/authorize`
+    continuation are forwarded to the OP; the session keeps the UPSTREAM
+    `auth_time` (touchAuthTime with the OP value — SSO reuse does not refresh
+    it); the proof cookie is set only when the upstream auth is fresh
+    (≤ 120 s); and a login that was supposed to re-authenticate but did not
+    is refused outright (400). `/authorize` also re-checks `max_age` against
+    the session's auth_time even when the proof cookie is presented.
+  - **JSON→SQLite migration was not atomic.** A failing legacy file logged
+    the error, still set `json_import_done` and left its half-inserted rows —
+    never retried. Each file now imports in its own transaction (rollback on
+    failure), failed files keep their name (retried next boot; successful
+    ones are renamed away) and the done flag lands only when everything
+    imported. Smoke-tested with users/web_sessions/device_grants + a corrupt
+    resources.json across three boots.
+  - **Housekeeping:** a taken `preferred_username` now falls back to the
+    deterministic `up-<hash>` localpart instead of  403ing the identity's
+    first login (the 403 page lists the (iss, sub) for the CLI); and
+    `provision = "existing"` is operable via `npm start -- account
+    bind-upstream <username> <iss> <sub>`.
 - **v0.6.0 release** (SQLite metadata + upstream external IdP mode, both
   smoke-tested; 160 checks):
   - **SQLite via `node:sqlite`**: no native addon (better-sqlite3 would
@@ -313,9 +363,10 @@ must not force the other. Blob storage stays content-addressed.
     simply fails that login. ID-token verification accepts the asymmetric
     JOSE algs (RS/PS/ES/EdDSA), rejects `none`/HMAC, requires the issuer to
     be https unless loopback or the explicit dev `allow_plain_http`.
-    Auto-provisioning takes only FREE usernames — an upstream identity can
-    never take over an existing local account; `provision = "existing"
-    restricts logins to pre-bound accounts.
+    Auto-provisioning takes only FREE usernames (falling back to the
+    deterministic `up-<hash>` localpart); an upstream identity can
+    never take over an existing local account. `provision = "existing"
+    restricts logins to accounts bound via the `account bind-upstream` CLI.
   - **s2s loopback is opt-in** (`[s2s] allow_loopback`, default OFF since
     v0.6.0): previously loopback domains were always allowed over plain
     http, which on a public instance is an SSRF vector toward the server's

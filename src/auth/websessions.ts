@@ -64,11 +64,14 @@ export class WebSessionStore {
     return { sid, csrfSecret, expiresAt: stored.expiresAt };
   }
 
-  /** Refresh auth_time after a forced interactive re-authentication (prompt=login). */
-  touchAuthTime(sid: string): void {
+  /** Record an interactive (re-)authentication for the session. `at` defaults
+   * to now (embedded password login); the upstream-IdP callback passes the
+   * OP's own auth_time so an OP-side SSO reuse does not mint local freshness
+   * (v0.6.1) — the value may even move backwards, which is correct. */
+  touchAuthTime(sid: string, at: number = Math.floor(Date.now() / 1000)): void {
     this.db
       .prepare("UPDATE web_sessions SET auth_time = ? WHERE sid = ?")
-      .run(Math.floor(Date.now() / 1000), sid);
+      .run(at, sid);
   }
 
   get(sid: string | undefined): { userId: string; fid: string; authTime: number; expiresAt: number; csrfSecret: string } | null {

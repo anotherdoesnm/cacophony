@@ -425,18 +425,20 @@ export function oidcProvider(deps: OidcDependencies): Hono {
     // forces it when the session's auth_time is older. Both are satisfied
     // exactly once by the one-time marker that POST /login sets (the marker
     // proves an interactive login just completed in this request chain).
+    // v0.6.1: the marker never overrides the actual auth_time — if max_age
+    // still considers the session's authentication stale (an upstream OP SSO
+    // reuse with an old auth_time no longer sets the marker, and even if one
+    // is presented) the login requirement stands.
     const cookies = parseCookies(c.req.header("Cookie"));
-    const reauthenticated = cookies[REAUTH_COOKIE] === "1";
+    const maxAgeStale =
+      params.maxAge !== undefined && (!webSession || nowSec() - webSession.authTime > params.maxAge);
+    const reauthenticated = cookies[REAUTH_COOKIE] === "1" && !maxAgeStale;
     if (reauthenticated) {
       // Consume the marker so the NEXT prompt=login re-prompts.
       setCookie(c, REAUTH_COOKIE, "", { maxAge: 0, secure: useSecureCookies() });
-    } else {
-      const maxAgeStale =
-        params.maxAge !== undefined && (!webSession || nowSec() - webSession.authTime > params.maxAge);
-      if (!webSession || params.prompt === "login" || maxAgeStale) {
-        const next = encodeURIComponent(`/authorize?${query.toString()}`);
-        return c.redirect(`/login?next=${next}`);
-      }
+    } else if (!webSession || params.prompt === "login" || maxAgeStale) {
+      const next = encodeURIComponent(`/authorize?${query.toString()}`);
+      return c.redirect(`/login?next=${next}`);
     }
     if (!webSession) {
       const next = encodeURIComponent(`/authorize?${query.toString()}`);
