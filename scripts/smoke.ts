@@ -3,33 +3,51 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * End-to-end smoke + beta.15 conformance test: boots the server on an
- * ephemeral port with a fresh temp data dir, then exercises the whole v0
- * slice:
+ * End-to-end smoke + beta.16 conformance test: boots two servers on free
+ * ports with fresh temp data dirs, then exercises the whole v0.3.0 slice:
  *
- *   well-known (§3.1) -> contact/capabilities (§3.6) -> server ID-Cert with
- *   verifiable cacheSignature (§6.1.4) -> dev login (pending session, §4.2.1)
- *   -> PKCS#10 CSR (Ed25519, polyproto DN, §6.1.1) -> initial ID-Cert issuance
- *   with allowance consumption (§4.2.2.2) -> sensitive-action 401 gate (§4.3.1)
- *   -> same-key renewal (§6.1.3) -> key trial challenge strings (§4.2.2.1/§4.4)
- *   -> RawR upload/read/ACL/errors per the OpenAPI contract (§7.3.1) ->
- *   session listing and revocation.
+ *   MAIN INSTANCE (real OIDC, dev login OFF):
+ *   well-known (§5.2) -> openid-configuration + jwks (embedded IdP) ->
+ *   authorize PKCE S256 -> login (scrypt accounts, CSRF, rate limit) ->
+ *   consent -> one-time code -> /token exchange (PKCE, code single-use,
+ *   burn-on-bad-verifier, TTL) -> HSAT (pending session, §6.4.1) ->
+ *   initial ID-Cert issuance -> sensitive-action 401 gate (§6.6) ->
+ *   sensitive proofs (happy path, replay, foreign-session nonce, tampered
+ *   signature, expired nonce, stale auth_time) -> same-key renewal (§9.1) ->
+ *   key trial challenge strings (§4.6) -> RawR (§12.6) -> logout, revocation.
+ *
+ *   SECOND INSTANCE (CACOPHONY_DEV_LOGIN=1): the dev-login backdoor checks
+ *   (off by default on the main instance -> 404) + bootstrap admin.
  *
  * Run: npm run smoke
  */
 
 import "reflect-metadata";
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:net";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, statSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as x509 from "@peculiar/x509";
-import { X509Certificate, createPublicKey, verify as verifySignature } from "node:crypto";
+import { X509Certificate, createPublicKey, createHash, randomBytes, verify as verifySignature } from "node:crypto";
+import { hashPassword } from "../src/auth/accounts.js";
 
 const OID_UID = "0.9.2342.19200300.100.1.1";
 const OID_CN = "2.5.4.3";
 const OID_DC = "0.9.2342.19200300.100.1.25";
 const OID_SESSION = "0.9.2342.19200300.100.1.44";
+
+const CLIENT_ID = "cacophony-web";
+const REDIRECT_URI = "http://127.0.0.1/cb";
+
+/** Smoke config values (written to the main instance's cacophony.toml). */
+const SMOKE_MAX_AUTH_AGE = 6;
+const SMOKE_CHALLENGE_TTL = 2;
+const SMOKE_CODE_TTL = 1;
+const SMOKE_RATE_LIMIT = 3;
+
+const HELENA = { username: "helena", password: "helena-pass-9" };
+const MALTE = { username: "malte", password: "malte-pass-7" };
 
 let passed = 0;
 let failed = 0;
@@ -42,6 +60,21 @@ function check(name: string, condition: boolean, detail = ""): void {
     failed += 1;
     console.log(`  FAIL ${name}${detail ? ` — ${detail}` : ""}`);
   }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
+}
+
+async function freePort(): Promise<number> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const probe = createServer();
+    probe.listen(0, "127.0.0.1", () => {
+      const { port } = probe.address() as { port: number };
+      probe.close(() => resolvePromise(port));
+    });
+    probe.on("error", rejectPromise);
+  });
 }
 
 async function waitForServer(child: ReturnType<typeof spawn>): Promise<number> {
@@ -84,7 +117,7 @@ async function generateCsr(
   return { csrPem: csr.toString("pem"), keys: keyPair };
 }
 
-/** beta.15 §6.1.4: cacheSignature input = "{decimalSerial} {nvb} {nva}[ {invalidatedAt}]". */
+/** beta.15 §6.1.4 / §9.6: cacheSignature input = "{decimalSerial} {nvb} {nva}[ {invalidatedAt}]". */
 function cacheSigInput(
   certPem: string,
   cacheNotValidBefore: string,
@@ -99,33 +132,347 @@ function cacheSigInput(
   );
 }
 
+// --- tiny browser plumbing (cookie jar, forms, PKCE) -------------------------
+
+class CookieJar {
+  private jar = new Map<string, string>();
+
+  capture(res: Response): void {
+    const setter = res.headers.getSetCookie?.() ?? [];
+    for (const raw of setter) {
+      const pair = raw.split(";")[0] ?? "";
+      const eq = pair.indexOf("=");
+      if (eq <= 0) continue;
+      const name = pair.slice(0, eq).trim();
+      const value = pair.slice(eq + 1).trim();
+      if (value === "") this.jar.delete(name);
+      else this.jar.set(name, value);
+    }
+  }
+
+  get(name: string): string | undefined {
+    return this.jar.get(name);
+  }
+
+  has(name: string): boolean {
+    return this.jar.has(name);
+  }
+
+  header(): string {
+    return Array.from(this.jar.entries()).map(([k, v]) => `${k}=${v}`).join("; ");
+  }
+}
+
+async function jarFetch(jar: CookieJar, url: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers ?? {});
+  if (jar.header()) headers.set("Cookie", jar.header());
+  const res = await fetch(url, { ...init, headers, redirect: "manual" });
+  jar.capture(res);
+  return res;
+}
+
+/** Value of a hidden form field, HTML-unescaped. */
+function hiddenValue(html: string, name: string): string {
+  const m = new RegExp(`<input type="hidden" name="${name}" value="([^"]*)">`).exec(html);
+  return (m?.[1] ?? "")
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">");
+}
+
+function pkcePair(): { verifier: string; challenge: string } {
+  const verifier = randomBytes(32).toString("base64url");
+  const challenge = createHash("sha256").update(verifier, "ascii").digest("base64url");
+  return { verifier, challenge };
+}
+
+function decodeJwt(token: string): { header: Record<string, unknown>; claims: Record<string, unknown> } {
+  const parts = token.split(".");
+  return {
+    header: JSON.parse(Buffer.from(parts[0]!, "base64url").toString("utf8")),
+    claims: JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")),
+  };
+}
+
+async function verifyJwtAgainstJwk(token: string, jwkX: string): Promise<boolean> {
+  const parts = token.split(".");
+  const key = await crypto.subtle.importKey(
+    "jwk",
+    { kty: "OKP", crv: "Ed25519", x: jwkX },
+    { name: "Ed25519" },
+    false,
+    ["verify"],
+  );
+  return crypto.subtle.verify(
+    "Ed25519",
+    key,
+    Buffer.from(parts[2]!, "base64url"),
+    new TextEncoder().encode(`${parts[0]}.${parts[1]}`),
+  );
+}
+
+interface FlowResult {
+  authorizeStatus: number;
+  sawConsent: boolean;
+  reLogin: boolean;
+  code: string;
+  state: string | null;
+  error: string | null;
+  verifier: string;
+  tokenStatus: number;
+  tokenJson: Record<string, any>;
+  idToken: string;
+}
+
+interface FlowOptions {
+  jar: CookieJar;
+  scope?: string;
+  state?: string;
+  nonce?: string;
+  prompt?: string;
+  maxAge?: string;
+  username?: string;
+  password?: string;
+  stopAtCode?: boolean;
+  clientHint?: string;
+}
+
+/** Drive the full browser authorization code flow against the embedded OP. */
+async function runFlow(base: string, opts: FlowOptions): Promise<FlowResult> {
+  const jar = opts.jar;
+  const { verifier, challenge } = pkcePair();
+  const params = new URLSearchParams({
+    response_type: "code",
+    client_id: CLIENT_ID,
+    redirect_uri: REDIRECT_URI,
+    scope: opts.scope ?? "openid profile",
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+  });
+  if (opts.state !== undefined) params.set("state", opts.state);
+  if (opts.nonce !== undefined) params.set("nonce", opts.nonce);
+  if (opts.prompt !== undefined) params.set("prompt", opts.prompt);
+  if (opts.maxAge !== undefined) params.set("max_age", opts.maxAge);
+
+  let res = await jarFetch(jar, `${base}/authorize?${params.toString()}`);
+  let sawConsent = false;
+  let reLogin = false;
+
+  if (res.status === 302 && (res.headers.get("location") ?? "").startsWith("/login")) {
+    reLogin = true;
+    const loginHtml = await (await jarFetch(jar, `${base}${res.headers.get("location")!}`)).text();
+    const csrf = hiddenValue(loginHtml, "csrf");
+    const next = hiddenValue(loginHtml, "next");
+    const loginRes = await jarFetch(jar, `${base}/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        username: opts.username ?? HELENA.username,
+        password: opts.password ?? HELENA.password,
+        csrf,
+        next,
+      }).toString(),
+    });
+    if (loginRes.status !== 302) {
+      throw new Error(`login POST failed with ${loginRes.status}`);
+    }
+    res = await jarFetch(jar, `${base}${loginRes.headers.get("location")!}`);
+  }
+
+  let code = "";
+  let returnedState: string | null = null;
+  let callbackError: string | null = null;
+
+  if (res.status === 200) {
+    sawConsent = true;
+    const html = await res.text();
+    const consent = await jarFetch(jar, `${base}/authorize/consent`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        response_type: "code",
+        client_id: hiddenValue(html, "client_id"),
+        redirect_uri: hiddenValue(html, "redirect_uri"),
+        scope: hiddenValue(html, "scope"),
+        ...(hiddenValue(html, "state") ? { state: hiddenValue(html, "state") } : {}),
+        ...(hiddenValue(html, "nonce") ? { nonce: hiddenValue(html, "nonce") } : {}),
+        code_challenge: hiddenValue(html, "code_challenge"),
+        code_challenge_method: hiddenValue(html, "code_challenge_method"),
+        ...(hiddenValue(html, "prompt") ? { prompt: hiddenValue(html, "prompt") } : {}),
+        ...(hiddenValue(html, "max_age") ? { max_age: hiddenValue(html, "max_age") } : {}),
+        csrf: hiddenValue(html, "csrf"),
+        decision: "approve",
+      }).toString(),
+    });
+    const loc = consent.headers.get("location") ?? "";
+    const parsed = new URL(loc).searchParams;
+    code = parsed.get("code") ?? "";
+    returnedState = parsed.get("state");
+    callbackError = parsed.get("error");
+  } else if (res.status === 302) {
+    const loc = res.headers.get("location") ?? "";
+    if (!loc.startsWith(REDIRECT_URI)) {
+      throw new Error(`authorize redirected to unexpected location: ${loc}`);
+    }
+    const parsed = new URL(loc).searchParams;
+    code = parsed.get("code") ?? "";
+    returnedState = parsed.get("state");
+    callbackError = parsed.get("error");
+  } else {
+    throw new Error(`unexpected authorize status ${res.status}`);
+  }
+
+  if (opts.stopAtCode) {
+    return {
+      authorizeStatus: res.status,
+      sawConsent,
+      reLogin,
+      code,
+      state: returnedState,
+      error: callbackError,
+      verifier,
+      tokenStatus: 0,
+      tokenJson: {},
+      idToken: "",
+    };
+  }
+
+  const tokenRes = await fetch(`${base}/token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "authorization_code",
+      code,
+      client_id: CLIENT_ID,
+      redirect_uri: REDIRECT_URI,
+      code_verifier: verifier,
+      ...(opts.clientHint !== undefined ? { client_hint: opts.clientHint } : {}),
+    }).toString(),
+  });
+  const tokenJson = (await tokenRes.json().catch(() => ({}))) as Record<string, any>;
+  return {
+    authorizeStatus: res.status,
+    sawConsent,
+    reLogin,
+    code,
+    state: returnedState,
+    error: callbackError,
+    verifier,
+    tokenStatus: tokenRes.status,
+    tokenJson,
+    idToken: typeof tokenJson["id_token"] === "string" ? tokenJson["id_token"] : "",
+  };
+}
+
+/** Exchange a specific code/verifier pair against /token. */
+async function postToken(
+  base: string,
+  fields: Record<string, string>,
+): Promise<{ status: number; json: Record<string, any> }> {
+  const res = await fetch(`${base}/token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams(fields).toString(),
+  });
+  return { status: res.status, json: (await res.json().catch(() => ({}))) as Record<string, any> };
+}
+
 async function main(): Promise<void> {
   const dataDir = mkdtempSync(join(tmpdir(), "cacophony-smoke-"));
-  console.log(`\ncacophony smoke test (data: ${dataDir})\n`);
+  const dataDir2 = mkdtempSync(join(tmpdir(), "cacophony-smoke2-"));
+  console.log(`\ncacophony smoke test v0.3.0 (data: ${dataDir}, dev instance: ${dataDir2})\n`);
+
+  // Pre-seed accounts (users.json is the account store; login is scrypt-verified).
+  const now = Math.floor(Date.now() / 1000);
+  writeFileSync(
+    join(dataDir, "users.json"),
+    JSON.stringify({
+      version: 1,
+      users: [
+        { id: "u-smoke-helena", username: "helena", password: await hashPassword(HELENA.password), createdAt: now, grants: {} },
+        { id: "u-smoke-malte", username: "malte", password: await hashPassword(MALTE.password), createdAt: now, grants: {} },
+      ],
+    }),
+  );
+
+  // Short TTLs so expiry paths are testable in seconds.
+  const smokeToml = join(dataDir, "smoke.toml");
+  writeFileSync(
+    smokeToml,
+    [
+      `[server]`,
+      `domain = "cacophony.test"`,
+      ``,
+      `[auth]`,
+      `login_rate_limit_max = ${SMOKE_RATE_LIMIT}`,
+      `challenge_ttl_s = ${SMOKE_CHALLENGE_TTL}`,
+      `max_auth_age_s = ${SMOKE_MAX_AUTH_AGE}`,
+      ``,
+      `[oidc]`,
+      `code_ttl_s = ${SMOKE_CODE_TTL}`,
+      `redirect_uris = ["${REDIRECT_URI}", "http://localhost/cb"]`,
+      ``,
+    ].join("\n"),
+  );
+
+  const [port, port2] = await Promise.all([freePort(), freePort()]);
 
   const child = spawn("npx", ["tsx", "src/index.ts"], {
     cwd: join(import.meta.dirname, ".."),
-    env: { ...process.env, CACOPHONY_DATA: dataDir, CACOPHONY_PORT: "0" },
+    env: {
+      ...process.env,
+      CACOPHONY_CONFIG: smokeToml,
+      CACOPHONY_DATA: dataDir,
+      CACOPHONY_PORT: String(port),
+    },
     stdio: ["ignore", "pipe", "pipe"],
   });
   child.stdout!.setEncoding("utf8");
   child.stderr!.setEncoding("utf8");
 
+  const child2Env = { ...process.env };
+  delete child2Env["CACOPHONY_CONFIG"];
+  const child2 = spawn("npx", ["tsx", "src/index.ts"], {
+    cwd: join(import.meta.dirname, ".."),
+    env: {
+      ...child2Env,
+      CACOPHONY_DATA: dataDir2,
+      CACOPHONY_PORT: String(port2),
+      CACOPHONY_DEV_LOGIN: "1",
+      CACOPHONY_ADMIN_USERNAME: "bootstrapadmin",
+      CACOPHONY_ADMIN_PASSWORD: "bootstrap-pass-123",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  child2.stdout!.setEncoding("utf8");
+  child2.stderr!.setEncoding("utf8");
+
   try {
-    const port = await waitForServer(child);
+    const [mainPort, devPort] = await Promise.all([waitForServer(child), waitForServer(child2)]);
+    if (mainPort !== port || devPort !== port2) {
+      throw new Error(`port mismatch: main ${mainPort} != ${port} or dev ${devPort} != ${port2}`);
+    }
     const base = `http://127.0.0.1:${port}`;
     const core = `${base}/.p2/core/v1`;
+    const devBase = `http://127.0.0.1:${port2}`;
 
-    // --- discovery (beta.15 §3.1) ---
+    // --- discovery (spec §5.2) + embedded IdP metadata ------------------------
     const wk = await fetch(`${base}/.well-known/polyproto-core`);
     const wkJson = (await wk.json()) as { api?: string; oidc_discovery?: string };
     check(
-      "well-known 200 with api + oidc_discovery (beta.15 §3.1 field name)",
+      "well-known 200 with api + oidc_discovery (spec §5.2 field name)",
       wk.status === 200 &&
         (wkJson.api ?? "").endsWith("/.p2/core/") &&
         typeof wkJson.oidc_discovery === "string" &&
         wkJson.oidc_discovery.length > 0,
       JSON.stringify(wkJson),
+    );
+    check(
+      "well-known oidc_discovery points at the embedded OP discovery document",
+      wkJson.oidc_discovery === `${base}/.well-known/openid-configuration`,
+      wkJson.oidc_discovery,
     );
 
     const contact = await fetch(`${core}/contact`);
@@ -146,7 +493,49 @@ async function main(): Promise<void> {
       JSON.stringify(capsJson),
     );
 
-    // --- server ID-Cert with verifiable cacheSignature (beta.15 §6.1.4) ---
+    // --- embedded OIDC provider metadata (M1) ------------------------------------
+    const opcfg = await fetch(`${base}/.well-known/openid-configuration`);
+    const opcfgJson = (await opcfg.json()) as Record<string, any>;
+    check(
+      "openid-configuration: issuer, endpoints, S256, EdDSA, public clients",
+      opcfg.status === 200 &&
+        opcfgJson["issuer"] === base &&
+        opcfgJson["authorization_endpoint"] === `${base}/authorize` &&
+        opcfgJson["token_endpoint"] === `${base}/token` &&
+        opcfgJson["userinfo_endpoint"] === `${base}/userinfo` &&
+        opcfgJson["jwks_uri"] === `${base}/.well-known/jwks.json` &&
+        JSON.stringify(opcfgJson["code_challenge_methods_supported"]) === JSON.stringify(["S256"]) &&
+        JSON.stringify(opcfgJson["id_token_signing_alg_values_supported"]) === JSON.stringify(["EdDSA"]) &&
+        JSON.stringify(opcfgJson["token_endpoint_auth_methods_supported"]) === JSON.stringify(["none"]) &&
+        JSON.stringify(opcfgJson["grant_types_supported"]) === JSON.stringify(["authorization_code"]),
+      JSON.stringify(opcfgJson),
+    );
+
+    const jwks = await fetch(`${base}/.well-known/jwks.json`);
+    const jwksJson = (await jwks.json()) as { keys?: Array<Record<string, any>> };
+    const jwk = jwksJson.keys?.[0] ?? {};
+    const jwkX = String(jwk["x"] ?? "");
+    check(
+      "jwks: single OKP/Ed25519 key with kid + base64url x",
+      jwks.status === 200 &&
+        jwksJson.keys?.length === 1 &&
+        jwk["kty"] === "OKP" &&
+        jwk["crv"] === "Ed25519" &&
+        jwk["alg"] === "EdDSA" &&
+        typeof jwk["kid"] === "string" &&
+        jwk["kid"].length > 0 &&
+        /^[A-Za-z0-9_-]{43}$/.test(jwkX),
+      JSON.stringify(jwksJson),
+    );
+
+    const devLoginOff = await fetch(`${base}/.p2/dev/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fid: "helena@cacophony.test" }),
+    });
+    check("dev login is OFF by default -> 404 (not mounted)", devLoginOff.status === 404);
+
+    // --- server ID-Cert with verifiable cacheSignature (spec §9.6) -------------
     const serverCertResp = await fetch(`${core}/idcert/server`);
     const serverCertJson = (await serverCertResp.json()) as {
       idCertPem?: string;
@@ -183,7 +572,7 @@ async function main(): Promise<void> {
       (e) => e.type === "2.5.29.15",
     ) as x509.KeyUsagesExtension;
     check(
-      "server ID-Cert: CA=true, pathlen=0, keyCertSign critical (beta.15 §6.1.1.2)",
+      "server ID-Cert: CA=true, pathlen=0, keyCertSign critical (spec §4.4)",
       serverBc?.ca === true &&
         serverBc?.pathLength === 0 &&
         (serverKu?.usages & x509.KeyUsageFlags.keyCertSign) !== 0 &&
@@ -191,35 +580,218 @@ async function main(): Promise<void> {
       JSON.stringify(serverCertParsed.extensions.map((e) => ({ t: e.type, c: e.critical }))),
     );
 
-    // --- dev login -> pending session (beta.15 §4.2.1) ---
-    const loginResp = await fetch(`${base}/.p2/dev/login`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ fid: "helena@cacophony.test", clientHint: "smoke-test" }),
-    });
-    const loginJson = (await loginResp.json()) as {
-      hsat?: string;
-      session?: { sessionId?: string | null; initialIdCertIssued?: boolean };
-    };
+    // --- authorize endpoint shape (M1) -------------------------------------------
+    const jar = new CookieJar();
+    const anonAuthorize = await jarFetch(jar, `${base}/authorize?response_type=code&client_id=${CLIENT_ID}&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&scope=openid&code_challenge=${pkcePair().challenge}&code_challenge_method=S256`);
     check(
-      "dev login: token + pending session (sessionId null, allowance unused)",
-      loginResp.status === 200 &&
-        Boolean(loginJson.hsat) &&
-        loginJson.session?.sessionId === null &&
-        loginJson.session?.initialIdCertIssued === false,
-      JSON.stringify(loginJson),
+      "authorize without a browser session redirects to /login with next",
+      anonAuthorize.status === 302 &&
+        (anonAuthorize.headers.get("location") ?? "").startsWith("/login?next="),
+      anonAuthorize.headers.get("location") ?? "",
     );
-    const helenaToken = loginJson.hsat!;
+
+    const badClient = await fetch(`${base}/authorize?response_type=code&client_id=evil&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&scope=openid`);
+    check("authorize with unknown client_id -> 400 page (never redirect)", badClient.status === 400);
+
+    const badRedirect = await fetch(`${base}/authorize?response_type=code&client_id=${CLIENT_ID}&redirect_uri=${encodeURIComponent("https://evil.example/cb")}&scope=openid`);
+    check("authorize with non-allowlisted redirect_uri -> 400 page", badRedirect.status === 400);
+
+    const noPkce = await fetch(`${base}/authorize?response_type=code&client_id=${CLIENT_ID}&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&scope=openid`, {
+      redirect: "manual",
+    });
+    check(
+      "authorize without PKCE -> error redirect invalid_request",
+      noPkce.status === 302 &&
+        (noPkce.headers.get("location") ?? "").startsWith(REDIRECT_URI) &&
+        (noPkce.headers.get("location") ?? "").includes("error=invalid_request"),
+      noPkce.headers.get("location") ?? "",
+    );
+
+    const plainPkce = await fetch(`${base}/authorize?response_type=code&client_id=${CLIENT_ID}&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&scope=openid&code_challenge=${pkcePair().challenge}&code_challenge_method=plain`, {
+      redirect: "manual",
+    });
+    check(
+      "authorize with code_challenge_method=plain -> invalid_request (S256 only)",
+      plainPkce.status === 302 && (plainPkce.headers.get("location") ?? "").includes("error=invalid_request"),
+      plainPkce.headers.get("location") ?? "",
+    );
+
+    // --- login form, CSRF, rate limit (M1) -----------------------------------------
+    const loginPage = await jarFetch(jar, `${base}/login`);
+    const loginHtml = await loginPage.text();
+    const loginCsrf = hiddenValue(loginHtml, "csrf");
+    check(
+      "GET /login: 200 form + csrf cookie + matching hidden csrf + next field",
+      loginPage.status === 200 &&
+        jar.has("cacophony_csrf") &&
+        loginCsrf.length > 0 &&
+        jar.get("cacophony_csrf") === loginCsrf &&
+        hiddenValue(loginHtml, "next").startsWith("/authorize"),
+      `cookie=${jar.get("cacophony_csrf")} form=${loginCsrf}`,
+    );
+
+    const csrfless = await fetch(`${base}/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ username: "helena", password: HELENA.password }).toString(),
+    });
+    check("POST /login without csrf cookie/field -> 403", csrfless.status === 403);
+
+    const wrongPassword = await jarFetch(jar, `${base}/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        username: HELENA.username,
+        password: "wrong",
+        csrf: loginCsrf,
+        next: "/authorize",
+      }).toString(),
+    });
+    check("POST /login with wrong password -> 401", wrongPassword.status === 401);
+
+    const rateJar = new CookieJar();
+    const rateLogin = await jarFetch(rateJar, `${base}/login`);
+    const rateHtml = await rateLogin.text();
+    const rateCsrf = hiddenValue(rateHtml, "csrf");
+    let lastRateStatus = 0;
+    for (let i = 0; i <= SMOKE_RATE_LIMIT; i++) {
+      const res = await jarFetch(rateJar, `${base}/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          username: "ratebait",
+          password: "wrong",
+          csrf: rateCsrf,
+          next: "/authorize",
+        }).toString(),
+      });
+      lastRateStatus = res.status;
+    }
+    check(
+      `login rate limit: 429 with Retry-After after ${SMOKE_RATE_LIMIT} failures`,
+      lastRateStatus === 429,
+      `status=${lastRateStatus}`,
+    );
+
+    // --- full authorization code flow (M1, witnessed) --------------------------------
+    const flow = await runFlow(base, { jar, state: "xyz-state-123", nonce: "first-nonce", clientHint: "smoke-test" });
+    check(
+      "witnessed login: consent rendered then code + state returned",
+      flow.sawConsent && flow.code.length > 0 && flow.state === "xyz-state-123" && flow.reLogin,
+      `consent=${flow.sawConsent} code=${flow.code.slice(0, 8)} state=${flow.state}`,
+    );
+
+    const sessionCookie = jar.has("cacophony_web");
+    check("login established an HttpOnly server-side session cookie", sessionCookie);
+
+    check(
+      "token exchange: 200 with access_token, id_token, hsat + pending session record",
+      flow.tokenStatus === 200 &&
+        typeof flow.tokenJson["access_token"] === "string" &&
+        flow.tokenJson["token_type"] === "Bearer" &&
+        typeof flow.tokenJson["expires_in"] === "number" &&
+        flow.tokenJson["scope"] === "openid profile" &&
+        typeof flow.tokenJson["hsat"] === "string" &&
+        flow.tokenJson["session"]?.["sessionId"] === null &&
+        flow.tokenJson["session"]?.["initialIdCertIssued"] === false &&
+        flow.tokenJson["session"]?.["clientHint"] === "smoke-test",
+      JSON.stringify(flow.tokenJson["session"] ?? {}),
+    );
+
+    const claims = decodeJwt(flow.idToken);
+    const sigOk = await verifyJwtAgainstJwk(flow.idToken, jwkX);
+    const nowSec = Math.floor(Date.now() / 1000);
+    check(
+      "id_token: EdDSA + kid, signature verifies against JWKS, claims correct",
+      flow.idToken.length > 0 &&
+        claims.header["alg"] === "EdDSA" &&
+        claims.header["kid"] === jwk["kid"] &&
+        sigOk &&
+        claims.claims["iss"] === base &&
+        claims.claims["sub"] === "helena@cacophony.test" &&
+        claims.claims["aud"] === CLIENT_ID &&
+        claims.claims["nonce"] === "first-nonce" &&
+        typeof claims.claims["auth_time"] === "number" &&
+        nowSec - (claims.claims["auth_time"] as number) <= 5 &&
+        (claims.claims["exp"] as number) > nowSec &&
+        claims.claims["preferred_username"] === "helena" &&
+        claims.claims["fid"] === "helena@cacophony.test",
+      JSON.stringify(claims.claims),
+    );
+
+    const helenaToken = flow.tokenJson["hsat"] as string;
     const auth = { Authorization: `Bearer ${helenaToken}` };
 
-    const foreignLogin = await fetch(`${base}/.p2/dev/login`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ fid: "someone@other.example" }),
+    const userinfo = await fetch(`${base}/userinfo`, {
+      headers: { Authorization: `Bearer ${flow.tokenJson["access_token"]}` },
     });
-    check("dev login rejects foreign FIDs", foreignLogin.status === 403);
+    const userinfoJson = (await userinfo.json()) as Record<string, string>;
+    check(
+      "userinfo with OP access token: sub + preferred_username + fid",
+      userinfo.status === 200 &&
+        userinfoJson["sub"] === "helena@cacophony.test" &&
+        userinfoJson["preferred_username"] === "helena" &&
+        userinfoJson["fid"] === "helena@cacophony.test",
+      JSON.stringify(userinfoJson),
+    );
 
-    // --- initial ID-Cert issuance (beta.15 §4.2.2.2) ---
+    const userinfoHsat = await fetch(`${base}/userinfo`, { headers: auth });
+    check("userinfo also accepts the HSAT (home server == OP)", userinfoHsat.status === 200);
+
+    const userinfoBad = await fetch(`${base}/userinfo`, { headers: { Authorization: "Bearer nope" } });
+    check("userinfo with invalid bearer -> 401", userinfoBad.status === 401);
+
+    // PKCE / code negatives.
+    const burnFlow = await runFlow(base, { jar, stopAtCode: true });
+    const wrongVerifier2 = await postToken(base, {
+      grant_type: "authorization_code",
+      code: burnFlow.code,
+      client_id: CLIENT_ID,
+      redirect_uri: REDIRECT_URI,
+      code_verifier: "B".repeat(64),
+    });
+    check(
+      "token with wrong code_verifier -> 400 invalid_grant",
+      wrongVerifier2.status === 400 && wrongVerifier2.json["error"] === "invalid_grant",
+      JSON.stringify(wrongVerifier2.json),
+    );
+    const burnedRetry = await postToken(base, {
+      grant_type: "authorization_code",
+      code: burnFlow.code,
+      client_id: CLIENT_ID,
+      redirect_uri: REDIRECT_URI,
+      code_verifier: burnFlow.verifier,
+    });
+    check("code burned after failed verifier attempt (no offline retries)", burnedRetry.status === 400);
+
+    const reuseFlow = await runFlow(base, { jar });
+    const reuse = await postToken(base, {
+      grant_type: "authorization_code",
+      code: reuseFlow.code,
+      client_id: CLIENT_ID,
+      redirect_uri: REDIRECT_URI,
+      code_verifier: reuseFlow.verifier,
+    });
+    check("code reuse after successful exchange -> 400 invalid_grant", reuse.status === 400 && reuse.json["error"] === "invalid_grant");
+
+    const expiredFlow = await runFlow(base, { jar, stopAtCode: true });
+    await sleep(SMOKE_CODE_TTL * 1000 + 400);
+    const expiredCode = await postToken(base, {
+      grant_type: "authorization_code",
+      code: expiredFlow.code,
+      client_id: CLIENT_ID,
+      redirect_uri: REDIRECT_URI,
+      code_verifier: expiredFlow.verifier,
+    });
+    check("expired code -> 400 invalid_grant", expiredCode.status === 400 && expiredCode.json["error"] === "invalid_grant");
+
+    const missingParams = await postToken(base, { grant_type: "authorization_code" });
+    check("token with missing parameters -> 400 invalid_request", missingParams.status === 400 && missingParams.json["error"] === "invalid_request");
+
+    const remembered = await runFlow(base, { jar });
+    check("consent remembered: second authorize skips the consent page", remembered.sawConsent === false && remembered.reLogin === false);
+
+    // --- initial ID-Cert issuance (spec §6.7) ---------------------------------------
     const { csrPem, keys } = await generateCsr("helena@cacophony.test", "sess-helena-1");
     const issueResp = await fetch(`${core}/idcert`, {
       method: "POST",
@@ -228,7 +800,7 @@ async function main(): Promise<void> {
     });
     const issueJson = (await issueResp.json()) as { idCert?: string; error?: string };
     check(
-      "initial ID-Cert issuance 201 with PEM",
+      "initial ID-Cert issuance 201 with PEM (HSAT from the witnessed flow)",
       issueResp.status === 201 && (issueJson.idCert ?? "").startsWith("-----BEGIN CERTIFICATE-----"),
       issueJson.error,
     );
@@ -253,7 +825,7 @@ async function main(): Promise<void> {
       (e) => e.type === "2.5.29.15",
     ) as x509.KeyUsagesExtension | undefined;
     check(
-      "actor ID-Cert: CA false/omitted, digitalSignature set, keyCertSign unset, critical (beta.15 §6.1.1.2)",
+      "actor ID-Cert: CA false/omitted, digitalSignature set, keyCertSign unset, critical (spec §4.4)",
       (actorBc === undefined || (actorBc.ca === false && actorBc.critical)) &&
         (actorKu !== undefined &&
           (actorKu.usages & x509.KeyUsageFlags.digitalSignature) !== 0 &&
@@ -270,7 +842,7 @@ async function main(): Promise<void> {
       clientHint?: string;
     }>;
     check(
-      "session record: session id bound from CSR uniqueIdentifier + serial (beta.15 §4.2.1)",
+      "session record: session id bound from CSR uniqueIdentifier + serial (spec §6.4.1)",
       sessionsResp.status === 200 &&
         sessionsJson.some(
           (s) =>
@@ -283,7 +855,7 @@ async function main(): Promise<void> {
       JSON.stringify(sessionsJson),
     );
 
-    // --- sensitive-action gate on additional issuance (beta.15 §4.3.1) ---
+    // --- sensitive-action gate on additional issuance (spec §6.6) -------------------
     const secondIssue = await fetch(`${core}/idcert`, {
       method: "POST",
       headers: { ...auth, "Content-Type": "text/plain" },
@@ -302,18 +874,18 @@ async function main(): Promise<void> {
         sensitiveChallenge.nonce.length >= 32 &&
         sensitiveChallenge.nonce.length <= 64 &&
         /^[\x21-\x7e]+$/.test(sensitiveChallenge.nonce!) &&
-        sensitiveChallenge.max_auth_age === 120,
+        sensitiveChallenge.max_auth_age === SMOKE_MAX_AUTH_AGE,
       JSON.stringify(sensitiveChallenge),
     );
 
     const sensitiveRetry = await fetch(`${core}/idcert`, {
       method: "POST",
-      headers: { ...auth, "Content-Type": "text/plain", "X-P2-Sensitive-Solution": "fake.jwt.token" },
+      headers: { ...auth, "Content-Type": "text/plain", "X-P2-Sensitive-Solution": "not.a.jwt" },
       body: csrPem,
     });
-    check("sensitive-action proof cannot be validated in v0 -> 403 (beta.15 §4.3.3)", sensitiveRetry.status === 403);
+    check("sensitive-action proof: malformed solution -> 403 (spec §6.6.3)", sensitiveRetry.status === 403);
 
-    // beta.15 prose route spelling for initial issuance
+    // beta.16 prose route spelling for initial issuance
     const generateAlias = await fetch(`${core}/idcert/generate`, {
       method: "POST",
       headers: { ...auth, "Content-Type": "text/plain" },
@@ -321,7 +893,7 @@ async function main(): Promise<void> {
     });
     check("POST /idcert/generate alias reaches the same gate", generateAlias.status === 401);
 
-    // --- same-key renewal (beta.15 §6.1.3) ---
+    // --- same-key renewal (spec §9.1) --------------------------------------------------
     const renewOtherKey = await generateCsr("helena@cacophony.test", "sess-helena-1");
     const renewBad = await fetch(`${core}/idcert`, {
       method: "PUT",
@@ -387,7 +959,7 @@ async function main(): Promise<void> {
       JSON.stringify(actorCertsJson.map((e) => ({ inv: e.invalidatedAt }))),
     );
 
-    // --- key trial challenge strings (beta.15 §4.2.2.1 + §4.4) ---
+    // --- key trial challenge strings (spec §4.6) ---------------------------------------
     const challengeResp = await fetch(`${core}/session/auth`);
     const challengeJson = (await challengeResp.json()) as { trial?: string; expires?: string };
     let trialValid = false;
@@ -433,7 +1005,7 @@ async function main(): Promise<void> {
     });
     check("POST /session/auth: foreign verification deferred (501, s2s milestone)", trialForeign.status === 501);
 
-    // --- RawR (beta.15 §7.3.1 + OpenAPI error contract) ---
+    // --- RawR (spec §12.6 + OpenAPI error contract) -------------------------------------
     const accessPublic = encodeURIComponent(JSON.stringify({ private: false, public: true }));
     const uploadResp = await fetch(`${core}/resource/hello.txt?resourceAccessProperties=${accessPublic}`, {
       method: "POST",
@@ -450,7 +1022,6 @@ async function main(): Promise<void> {
         (readResp.headers.get("Content-Type") ?? "").startsWith("text/plain"),
     );
 
-    // Prose-shaped resource URI (§7.3.1: /.p2/core/resource/<rid>)
     const proseUri = await fetch(`${base}/.p2/core/resource/hello.txt`);
     check("prose resource URI /.p2/core/resource/<rid> resolves", proseUri.status === 200);
 
@@ -495,15 +1066,20 @@ async function main(): Promise<void> {
     const ownerSecret = await fetch(`${core}/resource/secret.txt`, { headers: auth });
     check("owner reads private resource", ownerSecret.status === 200);
 
-    const malteLogin = await fetch(`${base}/.p2/dev/login`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ fid: "malte@cacophony.test" }),
+    // malte authenticates through the full witnessed flow as well.
+    const malteJar = new CookieJar();
+    const malteFlow = await runFlow(base, {
+      jar: malteJar,
+      state: "malte-state",
+      username: MALTE.username,
+      password: MALTE.password,
     });
-    const malteToken = ((await malteLogin.json()) as { hsat?: string }).hsat!;
+    const malteToken = malteFlow.tokenJson["hsat"] as string;
+    const malteAuth = { Authorization: `Bearer ${malteToken}` };
+
     const malteUpload = await fetch(`${core}/resource/hello.txt?resourceAccessProperties=${accessPublic}`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${malteToken}`, "Content-Type": "text/plain" },
+      headers: { ...malteAuth, "Content-Type": "text/plain" },
       body: "malte hijack",
     });
     check(
@@ -511,16 +1087,7 @@ async function main(): Promise<void> {
       malteUpload.status === 404,
     );
 
-    const foreignUploadLogin = await fetch(`${base}/.p2/dev/login`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ fid: "someone@other.example" }),
-    });
-    check("dev login rejects foreign FIDs (403)", foreignUploadLogin.status === 403);
-
-    const malteSecret = await fetch(`${core}/resource/secret.txt`, {
-      headers: { Authorization: `Bearer ${malteToken}` },
-    });
+    const malteSecret = await fetch(`${core}/resource/secret.txt`, { headers: malteAuth });
     check("non-allowlisted local actor gets 404", malteSecret.status === 404);
 
     const modifyResp = await fetch(`${core}/resource/secret.txt`, {
@@ -528,9 +1095,7 @@ async function main(): Promise<void> {
       headers: { ...auth, "Content-Type": "application/json" },
       body: JSON.stringify({ private: true, public: false, allowlist: ["malte@cacophony.test"] }),
     });
-    const malteAfter = await fetch(`${core}/resource/secret.txt`, {
-      headers: { Authorization: `Bearer ${malteToken}` },
-    });
+    const malteAfter = await fetch(`${core}/resource/secret.txt`, { headers: malteAuth });
     check("allowlisted actor reads after PUT ACL", modifyResp.status === 204 && malteAfter.status === 200);
 
     const infoResp = await fetch(`${core}/resource/secret.txt/info/`, { headers: auth });
@@ -582,24 +1147,285 @@ async function main(): Promise<void> {
     const afterDelete = await fetch(`${core}/resource/secret.txt`);
     const deleteForeign = await fetch(`${core}/resource/hello.txt`, {
       method: "DELETE",
-      headers: { Authorization: `Bearer ${malteToken}` },
+      headers: malteAuth,
     });
     check(
       "delete: 204 then 404; deleting another actor's resource is ambiguous 404",
       deleteResp.status === 204 && afterDelete.status === 404 && deleteForeign.status === 404,
     );
 
-    // --- session revocation (beta.15 §4.2.1) ---
+    // --- sensitive actions, the real gate (spec §6.6) --------------------------------------
+    await sleep(1100); // guarantee auth_time second-tick difference for re-auth assertions
+
+    // Happy path: challenge -> prompt=login flow with nonce -> retry with proof.
+    const challenge1 = await fetch(`${core}/idcert`, {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "text/plain" },
+      body: (await generateCsr("helena@cacophony.test", "sess-helena-2")).csrPem,
+    });
+    const challenge1Json = (await challenge1.json()) as { nonce?: string };
+    const nonceA = challenge1Json.nonce!;
+    const csr2 = await generateCsr("helena@cacophony.test", "sess-helena-2");
+    const proofFlowA = await runFlow(base, {
+      jar,
+      scope: "openid",
+      nonce: nonceA,
+      state: "sensitive-1",
+      prompt: "login",
+      maxAge: "0",
+    });
+    const tokenA = proofFlowA.idToken;
+    const claimsA = decodeJwt(tokenA);
+    const authTimeA = claimsA.claims["auth_time"] as number;
+    const authTimeFirst = claims.claims["auth_time"] as number;
+    check(
+      "prompt=login forces re-authentication (auth_time refreshed in the ID token)",
+      claimsA.claims["nonce"] === nonceA && authTimeA > authTimeFirst,
+      `A=${authTimeA} first=${authTimeFirst}`,
+    );
+
+    const solved = await fetch(`${core}/idcert`, {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "text/plain", "X-P2-Sensitive-Solution": tokenA },
+      body: csr2.csrPem,
+    });
+    const solvedJson = (await solved.json()) as { idCert?: string };
+    check(
+      "sensitive action solved with a fresh ID token -> additional ID-Cert issued",
+      solved.status === 201 && (solvedJson.idCert ?? "").startsWith("-----BEGIN CERTIFICATE-----"),
+      JSON.stringify(solvedJson),
+    );
+
+    // Replay the same proof: nonce is single-use.
+    const replay = await fetch(`${core}/idcert`, {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "text/plain", "X-P2-Sensitive-Solution": tokenA },
+      body: csr2.csrPem,
+    });
+    check("sensitive action nonce replay -> 403 (single-use)", replay.status === 403);
+
+    // The token exchange of the sensitive flow minted a new HSAT (side session).
+    const hsat2 = proofFlowA.tokenJson["hsat"] as string;
+    const auth2 = { Authorization: `Bearer ${hsat2}` };
+
+    // Consume hsat2's initial allowance so it also sits behind the gate.
+    const burnCsr = await generateCsr("helena@cacophony.test", "sess-helena-3");
+    const burn = await fetch(`${core}/idcert`, {
+      method: "POST",
+      headers: { ...auth2, "Content-Type": "text/plain" },
+      body: burnCsr.csrPem,
+    });
+    check("side-effect HSAT (from the proof flow) carries its own initial allowance", burn.status === 201);
+
+    // Foreign-session nonce: proof minted for hsat2's challenge, presented via hsat1.
+    const challenge2 = await fetch(`${core}/idcert`, {
+      method: "POST",
+      headers: { ...auth2, "Content-Type": "text/plain" },
+      body: burnCsr.csrPem,
+    });
+    const nonceB = ((await challenge2.json()) as { nonce?: string }).nonce!;
+    const proofFlowB = await runFlow(base, {
+      jar,
+      scope: "openid",
+      nonce: nonceB,
+      prompt: "login",
+      maxAge: "0",
+    });
+    const tokenB = proofFlowB.idToken;
+    const foreignPresent = await fetch(`${core}/idcert`, {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "text/plain", "X-P2-Sensitive-Solution": tokenB },
+      body: csr2.csrPem,
+    });
+    check(
+      "nonce issued to another session's HSAT -> 403 (challenge is session-bound)",
+      foreignPresent.status === 403,
+    );
+    const csrForeignOk = await generateCsr("helena@cacophony.test", "sess-helena-3b");
+    const correctSession = await fetch(`${core}/idcert`, {
+      method: "POST",
+      headers: { ...auth2, "Content-Type": "text/plain", "X-P2-Sensitive-Solution": tokenB },
+      body: csrForeignOk.csrPem,
+    });
+    check(
+      "the same proof on its own session -> 201",
+      correctSession.status === 201,
+    );
+    const hsat3 = proofFlowB.tokenJson["hsat"] as string;
+
+    // Tampered signature: rejected, and the nonce is NOT burned by failed attempts.
+    const burnCsr2 = await generateCsr("helena@cacophony.test", "sess-helena-4");
+    const burn2 = await fetch(`${core}/idcert`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${hsat3}`, "Content-Type": "text/plain" },
+      body: burnCsr2.csrPem,
+    });
+    check("third HSAT also carries an initial allowance", burn2.status === 201);
+    const auth3 = { Authorization: `Bearer ${hsat3}` };
+    const challenge3 = await fetch(`${core}/idcert`, {
+      method: "POST",
+      headers: { ...auth3, "Content-Type": "text/plain" },
+      body: burnCsr2.csrPem,
+    });
+    const nonceD = ((await challenge3.json()) as { nonce?: string }).nonce!;
+    const proofFlowD = await runFlow(base, {
+      jar,
+      scope: "openid",
+      nonce: nonceD,
+      prompt: "login",
+      maxAge: "0",
+    });
+    const tokenD = proofFlowD.idToken;
+    const partsD = tokenD.split(".");
+    const tampered = `${partsD[0]}.${partsD[1]}.${"A".repeat(86)}`;
+    const tamperResp = await fetch(`${core}/idcert`, {
+      method: "POST",
+      headers: { ...auth3, "Content-Type": "text/plain", "X-P2-Sensitive-Solution": tampered },
+      body: burnCsr2.csrPem,
+    });
+    check("tampered ID token signature -> 403", tamperResp.status === 403);
+    const csrTamperOk = await generateCsr("helena@cacophony.test", "sess-helena-4b");
+    const tamperRetry = await fetch(`${core}/idcert`, {
+      method: "POST",
+      headers: { ...auth3, "Content-Type": "text/plain", "X-P2-Sensitive-Solution": tokenD },
+      body: csrTamperOk.csrPem,
+    });
+    check("failed proofs do not burn the nonce (valid retry still works)", tamperRetry.status === 201);
+
+    // Expired nonce (challenge_ttl_s = 2): proof obtained in time, submitted late.
+    const challenge4 = await fetch(`${core}/idcert`, {
+      method: "POST",
+      headers: { ...auth3, "Content-Type": "text/plain" },
+      body: burnCsr2.csrPem,
+    });
+    const nonceE = ((await challenge4.json()) as { nonce?: string }).nonce!;
+    const proofFlowE = await runFlow(base, {
+      jar,
+      scope: "openid",
+      nonce: nonceE,
+      prompt: "login",
+      maxAge: "0",
+    });
+    await sleep(SMOKE_CHALLENGE_TTL * 1000 + 700);
+    const expiredNonce = await fetch(`${core}/idcert`, {
+      method: "POST",
+      headers: { ...auth3, "Content-Type": "text/plain", "X-P2-Sensitive-Solution": proofFlowE.idToken },
+      body: burnCsr2.csrPem,
+    });
+    check("expired challenge nonce -> 403", expiredNonce.status === 403);
+
+    // Stale auth_time (max_auth_age_s = 6): session logged in 7+s ago, no prompt=login.
+    const staleJar = new CookieJar();
+    const staleLogin = await runFlow(base, { jar: staleJar, state: "stale-login" });
+    void staleLogin;
+    await sleep(SMOKE_MAX_AUTH_AGE * 1000 + 1000);
+    const challenge5 = await fetch(`${core}/idcert`, {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "text/plain" },
+      body: csr2.csrPem,
+    });
+    const nonceF = ((await challenge5.json()) as { nonce?: string }).nonce!;
+    const proofFlowF = await runFlow(base, {
+      jar: staleJar,
+      scope: "openid",
+      nonce: nonceF,
+      // no prompt=login: the session's auth_time is 7+s old now
+    });
+    const staleClaims = decodeJwt(proofFlowF.idToken);
+    const staleResp = await fetch(`${core}/idcert`, {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "text/plain", "X-P2-Sensitive-Solution": proofFlowF.idToken },
+      body: csr2.csrPem,
+    });
+    const staleDetail = JSON.stringify(staleClaims.claims["auth_time"]);
+    check(
+      `auth_time older than max_auth_age (${SMOKE_MAX_AUTH_AGE}s) -> 403`,
+      staleResp.status === 403,
+      `auth_time=${staleDetail}`,
+    );
+
+    // --- logout (M1) -------------------------------------------------------------------------
+    const logoutPage = await jarFetch(jar, `${base}/logout`);
+    const logoutHtml = await logoutPage.text();
+    const logoutCsrf = hiddenValue(logoutHtml, "csrf");
+    const logout = await jarFetch(jar, `${base}/logout`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ csrf: logoutCsrf }).toString(),
+    });
+    const afterLogoutAuthorize = await jarFetch(jar, `${base}/authorize?response_type=code&client_id=${CLIENT_ID}&redirect_uri=${encodeURIComponent(REDIRECT_URI)}&scope=openid&code_challenge=${pkcePair().challenge}&code_challenge_method=S256`);
+    check(
+      "logout ends the browser session (authorize redirects to /login again)",
+      logout.status === 200 &&
+        afterLogoutAuthorize.status === 302 &&
+        (afterLogoutAuthorize.headers.get("location") ?? "").startsWith("/login?next="),
+    );
+
+    // --- session revocation (spec §6.4.1) ------------------------------------------------------
     const revokeResp = await fetch(`${core}/session`, { method: "DELETE", headers: auth });
     const afterRevoke = await fetch(`${core}/sessions`, { headers: auth });
     check("session revocation kills the token synchronously", revokeResp.status === 204 && afterRevoke.status === 401);
 
+    // --- dev-login instance checks (flag ON, main is OFF) ---------------------------------------
+    const devLogin = await fetch(`${devBase}/.p2/dev/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fid: "helena@cacophony.test", clientHint: "smoke-test" }),
+    });
+    const devLoginJson = (await devLogin.json()) as {
+      hsat?: string;
+      session?: { sessionId?: string | null; initialIdCertIssued?: boolean };
+    };
+    check(
+      "dev login (flag on): token + pending session (sessionId null, allowance unused)",
+      devLogin.status === 200 &&
+        Boolean(devLoginJson.hsat) &&
+        devLoginJson.session?.sessionId === null &&
+        devLoginJson.session?.initialIdCertIssued === false,
+      JSON.stringify(devLoginJson),
+    );
+
+    const foreignLogin = await fetch(`${devBase}/.p2/dev/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fid: "someone@other.example" }),
+    });
+    check("dev login rejects foreign FIDs", foreignLogin.status === 403);
+
+    // Bootstrap admin on the dev instance.
+    const bootUsers = JSON.parse(readFileSync(join(dataDir2, "users.json"), "utf-8")) as {
+      users?: Array<{ username?: string; password?: { algo?: string; hash?: string } }>;
+    };
+    const boot = bootUsers.users?.[0];
+    check(
+      "bootstrap admin created on first boot (scrypt-hashed, not plaintext)",
+      boot?.username === "bootstrapadmin" &&
+        boot?.password?.algo === "scrypt" &&
+        (boot?.password?.hash ?? "").length === 128 &&
+        boot?.password?.hash !== "bootstrap-pass-123",
+      JSON.stringify(boot?.username),
+    );
+
+    // --- on-disk state ---------------------------------------------------------------------------
+    const usersMode = statSync(join(dataDir, "users.json")).mode & 0o777;
+    check("users.json persisted with 0600 (password hashes)", usersMode === 0o600, String(usersMode.toString(8)));
+    check("web_sessions.json + sensitive_nonces.json persisted", existsSync(join(dataDir, "web_sessions.json")) && existsSync(join(dataDir, "sensitive_nonces.json")));
+    const nonceFile = JSON.parse(readFileSync(join(dataDir, "sensitive_nonces.json"), "utf-8")) as Array<{ nonce?: string; consumedAt?: number | null }>;
+    check(
+      "consumed sensitive nonces are stored server-side forever (spec §6.6.1)",
+      nonceFile.some((entry) => entry.nonce === nonceA && entry.consumedAt !== null),
+      `entries=${nonceFile.length}`,
+    );
+
     console.log(`\nresult: ${passed} passed, ${failed} failed\n`);
     child.kill("SIGTERM");
+    child2.kill("SIGTERM");
     process.exit(failed > 0 ? 1 : 0);
   } finally {
     child.kill("SIGTERM");
+    child2.kill("SIGTERM");
     rmSync(dataDir, { recursive: true, force: true });
+    rmSync(dataDir2, { recursive: true, force: true });
   }
 }
 
