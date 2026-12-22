@@ -6,14 +6,19 @@ SPDX-License-Identifier: MPL-2.0
 
 # cacophony.example.toml — copy to cacophony.toml and edit.
 # The server also reads CACOPHONY_* environment variables as overrides:
-#   CACOPHONY_PORT, CACOPHONY_DATA, CACOPHONY_DOMAIN
+#   CACOPHONY_PORT, CACOPHONY_HOST, CACOPHONY_DATA, CACOPHONY_DOMAIN,
+#   CACOPHONY_PUBLIC_BASE_URL, CACOPHONY_ISSUER, CACOPHONY_DEV_LOGIN,
+#   CACOPHONY_ADMIN_USERNAME, CACOPHONY_ADMIN_PASSWORD, CACOPHONY_CONFIG
 
 [server]
 # The domain part of every FID hosted here (helena@<domain>).
 domain = "cacophony.test"
+# Bind address. Keep 127.0.0.1 for bare-metal dev; containers need 0.0.0.0
+# (the Dockerfile sets CACOPHONY_HOST=0.0.0.0) or use --network host.
+host = "127.0.0.1"
 port = 8477
 # Public origin clients use to reach this server ("actual domain name",
-# beta.15 §3.1). Defaults to http://127.0.0.1:<port> when unset.
+# spec §5.2). Defaults to http://127.0.0.1:<port> when unset.
 public_base_url = "https://cacophony.example.net"
 # Where keys, blobs and metadata live. Keep this backed up and private.
 data_dir = "./data"
@@ -22,12 +27,45 @@ mail = "admin@cacophony.test"
 # Optional admin actor FID advertised via /contact.
 admin_fid = "helena@cacophony.test"
 # URL of the OIDC Provider configuration document, advertised via
-# /.well-known/polyproto-core as `oidc_discovery` (beta.15 §3.1).
-# v0 has no built-in IdP yet (see README), so this points at the dev issuer.
-oidc_discovery = "https://cacophony.example.net/.p2/dev/oidc-discovery"
+# /.well-known/polyproto-core as `oidc_discovery` (spec §5.2).
+# Defaults to the built-in provider's /.well-known/openid-configuration.
+oidc_discovery = "https://cacophony.example.net/.well-known/openid-configuration"
+
+[auth]
+# v0 dev login backdoor (POST /.p2/dev/login) — OFF by default; enable only
+# for testing with CACOPHONY_DEV_LOGIN=1. Never expose it to the internet.
+dev_login = false
+# Created on first boot while the user store is empty (scrypt-hashed at rest).
+bootstrap_admin_username = "admin"
+bootstrap_admin_password = "change-me-before-first-boot"
+# Failed logins per IP+username before 429 with Retry-After.
+login_rate_limit_max = 5
+login_rate_limit_window_s = 900
+# Browser login session cookie lifetime.
+web_session_ttl_s = 604800
+# Sensitive-action challenge nonce lifetime (spec §6.6.2 "challenge TTL").
+challenge_ttl_s = 600
+# max_auth_age advertised in sensitive-action challenges (spec §6.6.1: use 120).
+max_auth_age_s = 120
+# Cookie Secure attribute: "auto" (from issuer scheme) | true | false.
+secure_cookies = "auto"
+
+[oidc]
+# Issuer identifier. Defaults to server.public_base_url.
+issuer = "https://cacophony.example.net"
+# Accepted public client ids (PKCE S256 only, no client secrets).
+client_ids = ["cacophony-web"]
+# redirect_uri allowlist for the authorization endpoint. Defaults to
+# <public_base_url>/callback plus localhost dev callbacks — RESTRICT THIS
+# in production.
+redirect_uris = ["https://app.cacophony.example.net/callback"]
+# One-time authorization code lifetime.
+code_ttl_s = 120
+access_token_ttl_s = 3600
+id_token_ttl_s = 300
 
 [identity]
-# Lifetime of issued ID-Certs, in days. beta.15 §6.1.3: SHOULD be max 60.
+# Lifetime of issued ID-Certs, in days (spec §9.1: SHOULD be max 60).
 cert_validity_days = 60
 
 [rawr]
@@ -35,6 +73,6 @@ enabled = true
 # Total storage quota per actor, in bytes (1 GiB here).
 quota_bytes = 1073741824
 # RID length cap, reported as charLimit in 414 RID_TOO_LONG (uint8).
-# The beta.13-era OpenAPI default is 64; RawR export filenames in beta.15
-# §7.3.2 (64 hex chars + extension) can exceed that, so we default to 128.
+# The beta.13-era OpenAPI default is 64; RawR export filenames in spec §12.7
+# (64 hex chars + extension) can exceed that, so we default to 128.
 max_rid_chars = 128

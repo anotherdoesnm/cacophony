@@ -1,9 +1,9 @@
 {
   "name": "cacophony",
-  "version": "0.2.0",
-  "description": "An independent polyproto-core home server with RawR (content-addressed resources with ACLs)",
+  "version": "0.3.0",
+  "description": "An independent polyproto-core home server with built-in OIDC (WACF) and RawR (content-addressed resources with ACLs)",
   "type": "module",
-  "license": "SEE LICENSE IN README.md",
+  "license": "MPL-2.0",
   "engines": {
     "node": ">=22"
   },

@@ -6,86 +6,110 @@ SPDX-License-Identifier: MPL-2.0
 
 # cacophony
 
-An independent, vibe-coded **polyproto-core home server** in TypeScript — with
-working **RawR** (content-addressed resources with per-resource ACLs), which no
-existing implementation ships yet (sonata has it on the roadmap, see its
-implementation status table; josata targets the same spec).
+An independent, vibe-coded **polyproto-core home server** in TypeScript — with a
+**built-in OIDC provider** running the **Witnessed Authorization Code Flow**
+(M1 done), and working **RawR** (content-addressed resources with per-resource
+ACLs), which no existing implementation ships yet (sonata has it on the
+roadmap; josata targets the same spec).
 
 The name: polyphony is many voices agreeing; cacophony is your own noise in
 the mix. Your home, your rules, your noise.
 
-> **Status: v0.2.0, milestone M0+conformance audit done.** Single-user
-> oriented, not audited, spec is a beta and will change. Do not feed it your
-> production identity yet.
+> **Status: v0.3.0, milestone M1 done.** Multi-account capable but still
+> single-tenant oriented, not audited, spec is a beta and will change. Do not
+> feed it your production identity yet.
 
 ## What works (and what does not)
 
-Target: **polyproto-core v1.0-beta.15** (final state, prose of 2026-11-06),
-cross-checked against the polyproto-sdk reference implementation and the
-beta.15-era OpenAPI snapshot. The full requirement-by-requirement audit lives
-in [docs/conformance.md](docs/conformance.md); this table is the short form:
+Target: **polyproto-core v1.0-beta.16** (prose, polyproto.org as of
+2026-12), cross-checked against the polyproto-sdk reference implementation
+where it has caught up (the newest OpenAPI snapshot in typespec-openapi is
+still beta.13-era). The full requirement-by-requirement audit lives in
+[docs/conformance.md](docs/conformance.md); this table is the short form:
 
 | Area | Feature | Status |
 | --- | --- | --- |
-| Discovery | `GET /.well-known/polyproto-core` (`api` + `oidc_discovery`, beta.15 §3.1 field names) | ✓ |
+| Discovery | `GET /.well-known/polyproto-core` (`api` + `oidc_discovery`, §5.2) | ✓ |
 | Discovery | `GET /.p2/core/v1/capabilities` (core entry, semver version) | ✓ |
 | Discovery | `GET /.p2/core/v1/contact` | ✓ |
+| **M1: IdP** | `GET /.well-known/openid-configuration` + `GET /.well-known/jwks.json` (Ed25519, OKP, kid) | ✓ |
+| **M1: IdP** | `GET /authorize` — Authorization Code + PKCE **S256 only** (plain rejected), public clients, `prompt`/`max_age` honored | ✓ |
+| **M1: IdP** | Login/consent HTML with server-side sessions, scrypt passwords, CSRF (double-submit + session-bound), login rate limiting | ✓ |
+| **M1: WACF** | `POST /token` — one-time code exchange; **HSAT minted only after a successful witnessed exchange** (§6.1/§6.7); `id_token` (EdDSA), `access_token`, plus `hsat` + pending `session` | ✓ |
+| **M1: WACF** | `GET/POST /userinfo` (OP token or HSAT), `GET/POST /logout` | ✓ |
+| **M1** | Accounts in `data/users.json` (scrypt-hashed, 0600), bootstrap admin, consent memory per client | ✓ |
+| **M1** | **Sensitive actions** (§6.6): 401 `{type, nonce, max_auth_age}` challenge → `X-P2-Sensitive-Solution` ID-token validation (signature, iss, aud, sub, nonce single-use + TTL + session-bound, auth_time ≤ max_auth_age, exp) → 403 on any failure | ✓ |
 | Certificates | Server identity: Ed25519 root key + self-signed server ID-Cert (CA=true, pathlen=0, keyCertSign, critical), persisted | ✓ |
-| Certificates | `POST /idcert` and `POST /idcert/generate` (beta.15 §4.2.2.2 spelling) — actor ID-Cert from PKCS#10 CSR; pDN validated (uid = FID, CN = localpart, DC = domain, uniqueIdentifier = session id); session ids validated (IA5, 1-32, unique per actor) | ✓ |
-| Certificates | One initial ID-Cert per HSAT; second issuance = sensitive action → 401 `sensitive_action_required` challenge (§4.3.1); `X-P2-Sensitive-Solution` proofs rejected 403 until the IdP lands [M1] | ✓ |
-| Certificates | Renewal `PUT /idcert` — same session id + same keying material enforced, superseded certs get `invalidatedAt` (§6.1.3) | ✓ |
-| Certificates | `GET /idcert/server`, `GET /idcert/actor/{fid}` as `CacheableIDCert` with spec-exact `cacheSignature` (Ed25519 over `"{serial} {nvb} {nva}[ {inv}]"`, decimal serial, hex) and u64-as-string timestamps (§6.1.4) | ✓ |
-| Certificates | Cert lifetime default 60 days (§6.1.3 SHOULD) | ✓ |
-| Sessions | Pending session records: `sessionId`/`idCertSerial` null until first cert binds them from the CSR (§4.2.1); rejected CSRs do not consume the allowance | ✓ |
+| Certificates | `POST /idcert` and `POST /idcert/generate` — actor ID-Cert from PKCS#10 CSR; pDN validated (uid = FID, CN = localpart, DC = domain, uniqueIdentifier = session id as **PrintableString**, §3.2); session ids 1–256 chars, no whitespace, **case-insensitive** comparisons | ✓ |
+| Certificates | One initial ID-Cert per HSAT; second issuance = sensitive action (§6.6); `X-P2-Sensitive-Solution` proofs fully validated | ✓ |
+| Certificates | Renewal `PUT /idcert` — same session id + same keying material enforced, superseded certs get `invalidatedAt` (§9.1) | ✓ |
+| Certificates | `GET /idcert/server`, `GET /idcert/actor/{fid}` as `CacheableIDCert` with spec-exact `cacheSignature` (§9.6) and u64-as-string timestamps | ✓ |
+| Sessions | Pending session records: `sessionId`/`idCertSerial` null until first cert binds them from the CSR (§6.4.1) | ✓ |
 | Sessions | `GET /sessions`, `DELETE /session`, `DELETE /session/{sessionId}` | ✓ |
-| Sessions | Key trials: `GET /session/auth` issues JCS challenge strings (§4.4), transparency registry `GET /keytrial/{fid}` | ✓ |
+| Sessions | Key trials: `GET /session/auth` issues JCS challenge strings (§4.6), transparency registry `GET /keytrial/{fid}` | ✓ |
 | Sessions | `POST /session/auth` completion for foreign actors | ✗ (501 until outbound s2s, M2) |
-| Sessions | **Dev login** `POST /.p2/dev/login` (bearer HSAT stand-in) | ✓ (not in spec — replaced by witnessed OIDC in M1) |
-| Sessions | OIDC witnessed authorization code flow, SCIM, device grant, bots | ✗ (M1/M2/M3) |
+| Sessions | **Dev login** `POST /.p2/dev/login` | ✓ behind `CACOPHONY_DEV_LOGIN=1`, **off by default (404)** |
+| Sessions | SCIM provisioning, device grant, bots, upstream external IdP mode | ✗ (M2/M3) |
 | RawR | `POST /resource/{rid}` — upload, client-chosen RID (charLimit configurable, 414 `RID_TOO_LONG`), required Content-Length (411), quota (413 `TOO_LARGE` + `remainingStorageBytes`), dedup by sha-256, `UPLOAD_FORBIDDEN` for foreign FIDs | ✓ |
 | RawR | `GET /resource/{rid}` — anonymous read of public resources; ambiguous 404 for private (read/info/upload-to-foreign-RID/delete all leak nothing) | ✓ |
-| RawR | `PUT /resource/{rid}` (ACL modify), `DELETE`, `GET /resource/{rid}/info/`, `GET /resource/resources` (`limit` default 50, `sort` SizeAsc/SizeDesc/NewestFirst/OldestFirst), `GET /resource/usage` | ✓ (previews not generated) |
+| RawR | `PUT /resource/{rid}` (ACL modify), `DELETE`, `GET /resource/{rid}/info/`, `GET /resource/resources`, `GET /resource/usage` | ✓ |
 | RawR | ACL semantics: public / private / allowlist / denylist (FIDs and bare instance domains, deny beats allow, fail closed) | ✓ |
 | RawR | Prose resource URI `/.p2/core/resource/<rid>` (no version segment) mounted alongside the OpenAPI paths | ✓ |
-| Gateway | WebSocket/MQTT realtime events | ✗ (in-memory event bus seam provided) |
-| Federation | s2s key trial verification, migration/export (§7.1-§7.3.2), services, abuse | ✗ (M2/M3) |
+| Profiles | Profile IDs (§3.4, `@pid:fid` syntax) | ✗ (no routes yet; open question, see conformance notes) |
+| Gateway | WebSocket/MQTT realtime events (§10) | ✗ (in-memory event bus seam provided) |
+| Federation | s2s key trial verification, migration/export (§12.1–§12.7), services, abuse | ✗ (M2/M3) |
 
 Cryptography: Ed25519 via Node WebCrypto; CSR parsing via pkijs; certificate
 generation via `@peculiar/x509`. The pDN profile follows
 [polyproto-sdk](https://codeberg.org/polyphony/polyproto-sdk) (`src/lib.rs` OID
-constants, `src/types/pdn.rs` DN rules, `src/certs/idcerttbs/types.rs`
+constants, `src/types/pdn.rs` DN rules, `crates/polyproto-rs/src/certs`
 capabilities): actor certs get `BasicConstraints CA:FALSE` (critical) +
 `KeyUsage digitalSignature` (critical); the server cert is the domain CA
 (`CA:TRUE, pathLen 0`, `keyCertSign`). Issued certificates are
-openssl-parseable (checked).
+openssl-parseable (checked); the session id RDN is a **PrintableString** per
+beta.16 §3.2 (verified via `openssl asn1parse`).
 
-## Why not RawR-as-files?
+## The witnessed flow in one minute
 
-RawR resources are **content-addressed** (sha-256) but addressed by a
-**client-chosen RID** — a stable name that survives content updates, with ACLs
-per resource (not per directory tree like WebDAV). That is the piece Reprise
-(a Nextcloud-like personal cloud on polyproto) needs and nothing else
-provides today.
+```
+browser app (public client, PKCE S256)
+  └─ GET /authorize?client_id=cacophony-web&redirect_uri=…&code_challenge=…
+       └─ no session → /login (username + password, CSRF, rate limit)
+          → consent → one-time code (TTL 120s)
+  └─ POST /token { code, code_verifier }
+       → { access_token, id_token (EdDSA), hsat, session (pending) }
+  └─ POST /.p2/core/v1/idcert/generate  (Bearer hsat, PKCS#10 CSR)
+       → actor ID-Cert 201  (exactly one per HSAT)
+  └─ second issuance? → 401 sensitive_action_required + nonce
+       → new OIDC flow with prompt=login&max_age=0&nonce=…
+       → retry with X-P2-Sensitive-Solution: <id_token> → 201
+```
 
 ## Quickstart
 
 ```sh
 npm install
-cp cacophony.example.toml cacophony.toml   # edit domain/port/mail
+cp cacophony.example.toml cacophony.toml   # edit domain/public_base_url/credentials
 npm run dev                                # serves http://127.0.0.1:8477
-npm run smoke                              # 46-check end-to-end beta.15 conformance test
+npm run smoke                              # 87-check end-to-end beta.16 conformance test
+```
+
+Bootstrap the first account on an empty data dir:
+
+```sh
+CACOPHONY_ADMIN_USERNAME=helena CACOPHONY_ADMIN_PASSWORD='pick-a-good-one' npm run dev
 ```
 
 Try it by hand:
 
 ```sh
-# discovery
+# discovery + embedded OIDC provider
 curl -s localhost:8477/.well-known/polyproto-core
+curl -s localhost:8477/.well-known/openid-configuration
 
-# dev session (v0 only)
-curl -s -X POST localhost:8477/.p2/dev/login \
-  -H 'Content-Type: application/json' \
-  -d '{"fid":"helena@cacophony.test"}'
+# login through the browser flow at http://127.0.0.1:8477/authorize
+# (client_id=cacophony-web, redirect_uri=http://127.0.0.1/callback),
+# then exchange the code — the HSAT comes out of POST /token only.
 
 # upload a public resource (RID chosen by the client!)
 curl -s -X POST "localhost:8477/.p2/core/v1/resource/hello.txt?resourceAccessProperties=$(printf '{"private":false,"public":true}' | jq -sRr @uri)" \
@@ -96,56 +120,105 @@ curl -s -X POST "localhost:8477/.p2/core/v1/resource/hello.txt?resourceAccessPro
 curl -s localhost:8477/.p2/core/v1/resource/hello.txt
 ```
 
+Dev login backdoor (testing only, **404 unless enabled**):
+
+```sh
+CACOPHONY_DEV_LOGIN=1 npm run dev
+curl -s -X POST localhost:8477/.p2/dev/login \
+  -H 'Content-Type: application/json' \
+  -d '{"fid":"helena@cacophony.test"}'
+```
+
 Run it under Bun too: `bun run src/index.ts` (Hono + @hono/node-server are
 Bun-compatible).
+
+## Bind address / Docker
+
+`server.host` (env `CACOPHONY_HOST`, default `127.0.0.1`) controls the bind
+address. The Dockerfile sets `ENV CACOPHONY_HOST=0.0.0.0`, so
+`docker run -p 8477:8477` actually reaches the server:
+
+```sh
+docker build -t cacophony .
+docker run -p 8477:8477 \
+  -e CACOPHONY_DOMAIN=your.example.net \
+  -e CACOPHONY_PUBLIC_BASE_URL=https://your.example.net \
+  -e CACOPHONY_ADMIN_USERNAME=you -e CACOPHONY_ADMIN_PASSWORD=secret \
+  -v cacophony-data:/app/data cacophony
+```
+
+Behind a TLS-terminating reverse proxy, set `secure_cookies = true` (or serve
+`public_base_url` over https — `auto` derives it).
 
 ## Storage layout
 
 ```
 data/
-├── identity.json     # server key (JWK) + server ID-Cert (0600, unencrypted — TODO)
-├── sessions.json     # session records + tokens
-├── resources.json    # RID -> {sha256, size, owner, ACL}
-└── blobs/<sha256>    # content-addressed blobs, deduplicated
+├── identity.json          # server CA key (JWK) + server ID-Cert (0600)
+├── oidc_key.json          # Ed25519 OP signing key for ID tokens (0600)
+├── users.json             # accounts: scrypt password hashes + consent grants (0600)
+├── web_sessions.json      # browser login sessions (0600)
+├── sensitive_nonces.json  # sensitive-action challenge nonces, kept forever (§6.6.1)
+├── sessions.json          # HSAT session records
+├── resources.json         # RID -> {sha256, size, owner, ACL}
+└── blobs/<sha256>         # content-addressed blobs, deduplicated
 ```
 
-SQLite is the planned replacement for the JSON metadata files; blob storage
-stays content-addressed.
+SQLite is the planned replacement for the JSON metadata files (M2); blob
+storage stays content-addressed. The OP key is deliberately separate from the
+server CA key: different rotation lifetimes, revoking one must not force the
+other.
 
 ## Roadmap
 
-- **M1**: real OIDC issuer (witnessed authorization code flow, PKCE S256),
-  HSAT issuance after witnessing the exchange, sensitive-action ID token
-  validation (`X-P2-Sensitive-Solution`), drop the dev login.
 - **M2**: outbound s2s cert fetching + `POST /session/auth` completion,
-  SCIM provisioning, device authorization grant, SQLite metadata.
-- **M3**: gateway events over the event-bus seam (MQTT upstream proposal
-  pending — see polyphony discussions), RawR redirects (308), previews,
-  export/import (§7.3.2), migration redirects.
+  SCIM provisioning (externalId = `iss|sub` mapping), device authorization
+  grant, SQLite metadata, upstream external IdP mode (confidential client
+  toward a third-party OP).
+- **M3**: gateway events over the event-bus seam (spec §10 opcodes; MQTT
+  upstream proposal pending — see polyphony discussions), RawR redirects
+  (308), previews, export/import (§12.7), migration redirects.
 - **Conformance**: run [stimmgabel](https://codeberg.org/polyphony/stimmgabel)
-  against issued certs/signatures; re-audit on every spec bump (the published
-  docs are already at beta.16 — session ids switch IA5String → PrintableString,
-  "persona" → "profile"; tracked for the next audit).
+  against issued certs/signatures once it is ready; re-audit on every spec
+  bump (beta.16 audit done in v0.3.0 — see below).
+- **Profiles**: §3.4 profile IDs have no routes in any implementation yet —
+  tracked as an open question, not scheduled.
 
-## Design notes / known limitations (v0.2.0)
+## Design notes / known limitations (v0.3.0)
 
-- **Dev login is not authentication.** It exists so the rest of the slice is
-  testable before the IdP lands. Bearer tokens are opaque 32-byte randoms;
-  every HSAT authorizes exactly one initial ID-Cert.
-- **Server private key is stored unencrypted** (JWK, 0600). Fine for a
+- **Embedded IdP, not the multi-party deployment of §6.1.** The spec models
+  the home server as a confidential OIDC client toward a *separate* IdP;
+  cacophony hosts the OP in-process (the `oidc_discovery` field points at its
+  own `/.well-known/openid-configuration`). The client-facing contract is
+  preserved exactly — PKCE S256 public client, HSAT minted only at the token
+  endpoint after the witnessed exchange, client software never receives
+  upstream OIDC credentials. Upstream-external-IdP mode is M2.
+- **`sub` is the FID.** With no SCIM yet, ID-token `sub` = `user@domain`
+  (mutable localpart!). §6.2.1's stable mapping (`iss|sub`, SCIM externalId)
+  replaces it once SCIM lands; the internal immutable account id already
+  exists in `users.json` for that switch-over.
+- **Every code exchange mints a new HSAT**, including the token exchange a
+  sensitive-action flow performs to obtain its ID token. That matches the
+  spec's "a new witnessed login establishes a new HSAT-bound session" (§6.7)
+  but means session records accumulate; they are revocable via
+  `DELETE /session/{id}`.
+- **Dev login is not authentication.** It exists so the slice stays testable
+  without a browser; it is not even mounted unless `CACOPHONY_DEV_LOGIN=1`.
+- **Server private keys are stored unencrypted** (JWKs, 0600). Fine for a
   skeleton on your own box; fix before multi-user.
 - **Certificate serials** are random-but-safe-integer (53 bits) + counter —
-  small enough for exact JSON numbers in `SessionRecord.idCertSerial`, unique
-  per server. Revocation list does not exist yet (supersession via
-  `invalidatedAt` works).
+  exact JSON numbers for `SessionRecord.idCertSerial`. No revocation list
+  yet (supersession via `invalidatedAt` works).
 - **RawR**: neither public nor private defaults to *private* (fail closed).
-  `Content-Length` must match the body (400 on mismatch, 411 when absent).
-  RID charset is conservative `[A-Za-z0-9._~@:+-]`.
-- **Spec drift**: where the beta.15 prose, the beta.13-era OpenAPI snapshot
+  `Content-Length` must match the body. RID charset is conservative
+  `[A-Za-z0-9._~@:+-]`.
+- **Spec drift**: where the beta.16 prose, the beta.13-era OpenAPI snapshot
   and the SDK disagree, we follow prose > SDK > OpenAPI and document each
-  decision in [docs/conformance.md](docs/conformance.md).
+  decision in [docs/conformance.md](docs/conformance.md). Known SDK lag in
+  beta.16: session ids (SDK still IA5String/1–32; prose says
+  PrintableString/1–256 — we follow the prose).
 
 ## License
 
-MPL-2.0 is the ecosystem default (polyproto-sdk, sonata) — pick it unless you
-have a reason not to. Not yet added to the repo; do it before your first push.
+MPL-2.0 (see [LICENSE](LICENSE)) — the ecosystem default (polyproto-sdk,
+sonata).
