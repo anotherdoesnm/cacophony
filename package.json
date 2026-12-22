@@ -1,6 +1,6 @@
 {
   "name": "cacophony",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "An independent polyproto-core home server with built-in OIDC (WACF) and RawR (content-addressed resources with ACLs)",
   "type": "module",
   "license": "MPL-2.0",

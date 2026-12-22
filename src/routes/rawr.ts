@@ -6,6 +6,7 @@ import { Hono } from "hono";
 import type { Context, Next } from "hono";
 import { requireAuth } from "../sessions/auth.js";
 import type { SessionStore } from "../sessions/store.js";
+import type { ForeignSessionStore } from "../sessions/foreign.js";
 import { RawrError, RawrStore, parseAccessProperties } from "../rawr/store.js";
 import type { EventBus } from "../events/bus.js";
 import { parseFid } from "../types.js";
@@ -38,6 +39,7 @@ const CORE_BASE = "/.p2/core/v1";
 export function rawrRoute(
   rawr: RawrStore,
   sessions: SessionStore,
+  foreignSessions: ForeignSessionStore,
   events: EventBus,
   domain: string,
 ): Hono {
@@ -46,14 +48,25 @@ export function rawrRoute(
 
   const resolveAuth = async (c: Context, next: Next) => {
     // RawR reads can be anonymous when the resource is public; uploads and
-    // modifications always need a session. We resolve auth when a token is
-    // present but only enforce it per-route.
+    // modifications always need a session (HSAT for home actors, FSAT for
+    // foreign actors — §6.8). We resolve auth when a token is present but
+    // only enforce it per-route.
     const header = c.req.header("Authorization") ?? "";
     const match = /^Bearer\s+(.+)$/i.exec(header);
     if (match) {
       const result = sessions.authenticate(match[1]!);
       if (result) {
-        c.set("auth", { fid: result.fid, sessionId: result.session.sessionId, token: match[1]! });
+        c.set("auth", { fid: result.fid, sessionId: result.session.sessionId, token: match[1]!, origin: "home" });
+      } else {
+        const foreignResult = foreignSessions.authenticate(match[1]!);
+        if (foreignResult) {
+          c.set("auth", {
+            fid: foreignResult.fid,
+            sessionId: foreignResult.session.sessionId,
+            token: match[1]!,
+            origin: "foreign",
+          });
+        }
       }
     }
     await next();
@@ -62,7 +75,7 @@ export function rawrRoute(
   const mount = (base: string) => {
     // Static paths first — /resource/:rid would otherwise swallow
     // /resource/resources and /resource/usage.
-    route.get(`${base}/resource/resources`, requireAuth(sessions), (c) => {
+    route.get(`${base}/resource/resources`, requireAuth(sessions, foreignSessions), (c) => {
       const auth = c.get("auth");
       const limitRaw = c.req.query("limit");
       const limit = limitRaw !== undefined && limitRaw !== "" ? Number(limitRaw) : 50;
@@ -79,12 +92,12 @@ export function rawrRoute(
       return c.json(items.map((resourceInformation) => ({ resourceInformation })));
     });
 
-    route.get(`${base}/resource/usage`, requireAuth(sessions), (c) => {
+    route.get(`${base}/resource/usage`, requireAuth(sessions, foreignSessions), (c) => {
       const auth = c.get("auth");
       return c.json(rawr.usage(auth.fid));
     });
 
-    route.post(`${base}/resource/:rid`, requireAuth(sessions), async (c) => {
+    route.post(`${base}/resource/:rid`, requireAuth(sessions, foreignSessions), async (c) => {
       const auth = c.get("auth");
       const rid = c.req.param("rid")!;
       // beta.15 §7.3.1: uploads belong to actors of this instance; foreign
@@ -134,7 +147,7 @@ export function rawrRoute(
       }
     });
 
-    route.put(`${base}/resource/:rid`, requireAuth(sessions), async (c) => {
+    route.put(`${base}/resource/:rid`, requireAuth(sessions, foreignSessions), async (c) => {
       const auth = c.get("auth");
       const rid = c.req.param("rid")!;
       const access = (await c.req.json().catch(() => null)) as never;
@@ -156,7 +169,7 @@ export function rawrRoute(
       }
     });
 
-    route.delete(`${base}/resource/:rid`, requireAuth(sessions), (c) => {
+    route.delete(`${base}/resource/:rid`, requireAuth(sessions, foreignSessions), (c) => {
       const auth = c.get("auth");
       const rid = c.req.param("rid")!;
       try {

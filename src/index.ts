@@ -8,6 +8,8 @@ import { Hono } from "hono";
 import { loadConfig } from "./config.js";
 import { ensureServerIdentity } from "./idcert/ca.js";
 import { SessionStore } from "./sessions/store.js";
+import { ForeignSessionStore } from "./sessions/foreign.js";
+import { FederationClient } from "./s2s/federation.js";
 import { RawrStore } from "./rawr/store.js";
 import { EventBus } from "./events/bus.js";
 import { wellKnownRoute } from "./routes/wellknown.js";
@@ -33,11 +35,23 @@ async function main(): Promise<void> {
 
   const identity = await ensureServerIdentity(dataDir, config.server.domain);
   const sessions = new SessionStore(dataDir, events);
+  const foreignSessions = new ForeignSessionStore(dataDir, events);
+  // Outbound s2s federation client (spec §5.2/§6.8/§9.6): fetches + verifies
+  // foreign well-known discovery, server ID-Certs and actor ID-Certs, with
+  // §9.6 cache-window honoring. Host overrides + plain-http are dev knobs.
+  const federation = new FederationClient({
+    allowPlainHttp: config.s2s.allow_plain_http,
+    timeoutMs: config.s2s.timeout_ms,
+    hostOverrides: new Map(Object.entries(config.s2s.host_overrides)),
+  });
   const actorCerts = new Map<
     string,
     Array<{ pem: string; serial: string; sessionId: string; invalidatedAt?: number }>
   >();
-  const keyTrials = new Map<string, { trial: string; expires: number; completions: unknown[] }>();
+  const keyTrials = new Map<
+    string,
+    { trial: string; expires: number; completions: Array<{ fid: string; serialNumber: number; signature: string }> }
+  >();
   const rawr = new RawrStore(
     dataDir,
     { quotaBytes: config.rawr.quota_bytes, maxRidChars: config.rawr.max_rid_chars },
@@ -69,7 +83,7 @@ async function main(): Promise<void> {
   app.get("/", (c) =>
     c.json({
       name: "cacophony",
-      version: "0.3.1",
+      version: "0.4.0",
       well_known: "/.well-known/polyproto-core",
       core_api: `${config.server.public_base_url}/.p2/core/`,
       oidc_discovery: "/.well-known/openid-configuration",
@@ -81,9 +95,9 @@ async function main(): Promise<void> {
   app.route("/", oidcProvider({ config, users, webSessions, sessions, events, key: oidcKey, limiter }));
 
   app.route("/", wellKnownRoute(config));
-  app.route("/", coreRoute(config, identity, sessions, events, actorCerts, keyTrials, sensitive));
+  app.route("/", coreRoute(config, identity, sessions, foreignSessions, federation, events, actorCerts, keyTrials, sensitive));
   if (config.rawr.enabled) {
-    app.route("/", rawrRoute(rawr, sessions, events, config.server.domain));
+    app.route("/", rawrRoute(rawr, sessions, foreignSessions, events, config.server.domain));
   }
   // Dev login is a testing backdoor — mounted only when explicitly enabled.
   if (config.auth.dev_login) {

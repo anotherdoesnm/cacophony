@@ -8,16 +8,19 @@ SPDX-License-Identifier: MPL-2.0
 
 An independent, vibe-coded **polyproto-core home server** in TypeScript — with a
 **built-in OIDC provider** running the **Witnessed Authorization Code Flow**
-(M1 done), and working **RawR** (content-addressed resources with per-resource
-ACLs), which no existing implementation ships yet (sonata has it on the
-roadmap; josata targets the same spec).
+(M1 done), working **RawR** (content-addressed resources with per-resource
+ACLs), and working **outbound s2s federation** (M2 slice: foreign actor
+key-trial authentication over the wire) — none of which existing
+implementations ship yet (sonata has parts on the roadmap; josata targets
+the same spec).
 
 The name: polyphony is many voices agreeing; cacophony is your own noise in
 the mix. Your home, your rules, your noise.
 
-> **Status: v0.3.1, milestone M1 done (+ M1 bugfix round).** Multi-account
-> capable but still single-tenant oriented, not audited, spec is a beta and
-> will change. Do not feed it your production identity yet.
+> **Status: v0.4.0, milestone M1 done (+ bugfix round) + first M2 slice
+> (outbound s2s federation).** Multi-account capable but still single-tenant
+> oriented, not audited, spec is a beta and will change. Do not feed it your
+> production identity yet.
 
 ## What works (and what does not)
 
@@ -47,7 +50,8 @@ still beta.13-era). The full requirement-by-requirement audit lives in
 | Sessions | Pending session records: `sessionId`/`idCertSerial` null until first cert binds them from the CSR (§6.4.1) | ✓ |
 | Sessions | `GET /sessions`, `DELETE /session`, `DELETE /session/{sessionId}` | ✓ |
 | Sessions | Key trials: `GET /session/auth` issues JCS challenge strings (§4.6), transparency registry `GET /keytrial/{fid}` | ✓ |
-| Sessions | `POST /session/auth` completion for foreign actors | ✗ (501 until outbound s2s, M2) |
+| Sessions | **`POST /session/auth` completion for foreign actors: outbound s2s cert fetch + verify → FSAT** (§6.8) | ✓ |
+| Sessions | Foreign sessions: FSATs stored **hashed**, one active token per session (§6.4), listed/revoked like home sessions | ✓ |
 | Sessions | **Dev login** `POST /.p2/dev/login` | ✓ behind `CACOPHONY_DEV_LOGIN=1`, **off by default (404)** |
 | Sessions | SCIM provisioning — prose beta.16 still says MUST, but demotion to optional is proposed ([polyproto-dot-org#235](https://codeberg.org/polyphony/polyproto-dot-org/issues/235), Stage A, unmerged); embedded-IdP accounts until the spec moves | ✗ [M2] |
 | Sessions | Device grant, bots, upstream external IdP mode | ✗ (M2/M3) |
@@ -58,7 +62,8 @@ still beta.13-era). The full requirement-by-requirement audit lives in
 | RawR | Prose resource URI `/.p2/core/resource/<rid>` (no version segment) mounted alongside the OpenAPI paths | ✓ |
 | Profiles | Profile IDs (§3.4, `@pid:fid` syntax) | ✗ (no routes yet; open question, see conformance notes) |
 | Gateway | WebSocket/MQTT realtime events (§10) | ✗ (in-memory event bus seam provided) |
-| Federation | s2s key trial verification, migration/export (§12.1–§12.7), services, abuse | ✗ (M2/M3) |
+| Federation | Outbound s2s: well-known discovery (§5.2), foreign server + actor ID-Cert fetching with full verification (self-signature, CA, DC/domain match, chain, pDN, validity, invalidatedAt, cacheSignature §9.6/§9.7.1) and §9.6 cache-window caching | ✓ |
+| Federation | migration/export (§12.1–§12.7), services, abuse, §6.9 bots | ✗ (M3) |
 
 Cryptography: Ed25519 via Node WebCrypto; CSR parsing via pkijs; certificate
 generation via `@peculiar/x509`. The pDN profile follows
@@ -72,7 +77,7 @@ beta.16 §3.2 (verified via `openssl asn1parse`).
 
 ## The witnessed flow in one minute
 
-```
+```text
 browser app (public client, PKCE S256)
   └─ GET /authorize?client_id=cacophony-web&redirect_uri=…&code_challenge=…
        └─ no session → /login (username + password, CSRF, rate limit)
@@ -86,13 +91,31 @@ browser app (public client, PKCE S256)
        → retry with X-P2-Sensitive-Solution: <id_token> → 201
 ```
 
+## Foreign actor login in one minute (M2 slice, spec §6.8)
+
+```text
+helena@homea.test wants an account on THIS server (cacophony.test)
+  └─ her ID-Cert was issued by her home server, private key on her device
+  └─ GET  /.p2/core/v1/session/auth        → JCS challenge string (§4.6)
+  └─ helena signs the entire challenge string with her private identity key
+  └─ POST /.p2/core/v1/session/auth { signature, fid, serialNumber }
+       → we GET https://homea.test/.well-known/polyproto-core (§5.2)
+       → GET /idcert/server   → verify: self-signed, CA, DCs == domain,
+         cacheSignature (§9.6)
+       → GET /idcert/actor/{fid} → verify chain, pDN (uid=FID/CN=localpart),
+         validity, invalidatedAt, cache window (§9.7.1)
+       → verify her Ed25519 signature over our challenge → 200 { fsat, session }
+  └─ the FSAT is a normal bearer token here: sessions, RawR allowlist reads;
+     ID-Cert issuance and RawR uploads stay home-only (403)
+```
+
 ## Quickstart
 
 ```sh
 npm install
 cp cacophony.example.toml cacophony.toml   # edit domain/public_base_url/credentials
 npm run dev                                # serves http://127.0.0.1:8477
-npm run smoke                              # 103-check end-to-end beta.16 conformance test
+npm run smoke                              # 117-check end-to-end beta.16 conformance test
 ```
 
 Bootstrap the first account on an empty data dir:
@@ -161,6 +184,7 @@ data/                # 0700
 ├── web_sessions.json      # browser login sessions (0600)
 ├── sensitive_nonces.json  # sensitive-action challenge nonces, kept forever (§6.6.1, 0600)
 ├── sessions.json          # HSAT session records (0600)
+├── foreign_sessions.json  # FSAT records — SHA-256 hashes only, never the tokens (§6.8, 0600)
 ├── resources.json         # RID -> {sha256, size, owner, ACL} (0600)
 └── blobs/<sha256>         # content-addressed blobs, deduplicated (0600, dir 0700)
 ```
@@ -172,9 +196,11 @@ other.
 
 ## Roadmap
 
-- **M2**: outbound s2s cert fetching + `POST /session/auth` completion,
-  SCIM provisioning (externalId = `iss|sub` mapping) — kept on the roadmap,
-  but per [polyproto-dot-org#235](https://codeberg.org/polyphony/polyproto-dot-org/issues/235)
+- **M2 (in progress)**: ~~outbound s2s cert fetching + `POST /session/auth`
+  completion~~ — **done in v0.4.0** (foreign actor authentication, FSATs,
+  cross-instance smoke). Remaining M2 chunks: SCIM provisioning (externalId =
+  `iss|sub` mapping) — kept on the roadmap, but per
+  [polyproto-dot-org#235](https://codeberg.org/polyphony/polyproto-dot-org/issues/235)
   SCIM may end up optional-for-whoever-wants-it rather than MUST; watch that
   issue. Then: device authorization grant, SQLite metadata, upstream
   external IdP mode (confidential client toward a third-party OP).
@@ -183,12 +209,35 @@ other.
   (308), previews, export/import (§12.7), migration redirects.
 - **Conformance**: run [stimmgabel](https://codeberg.org/polyphony/stimmgabel)
   against issued certs/signatures once it is ready; re-audit on every spec
-  bump (beta.16 audit done in v0.3.0 — see below).
+  bump (beta.16 audit done in v0.3.0 — see below). Interop: point
+  `[s2s.host_overrides]` at a sonata instance to cross-check
+  well-known/server-cert wire formats (sonata's `idcert/actor` and keytrial
+  routes are not mounted as of 2026-12, so a full cross-implementation key
+  trial will have to wait for them).
 - **Profiles**: §3.4 profile IDs have no routes in any implementation yet —
   tracked as an open question, not scheduled.
 
-## Design notes / known limitations (v0.3.1)
+## Design notes / known limitations (v0.4.0)
 
+- **v0.4.0 M2 slice** (outbound s2s federation, smoke-tested across two
+  live instances): `POST /session/auth` now fetches the foreign home
+  server's well-known + server ID-Cert + actor ID-Certs and verifies them
+  (self-signature, CA flag, DC components equal to the visible domain per
+  §5.2 rule 5, issuer DN equality, chain signature, pDN rules, validity
+  window, `invalidatedAt`, cache envelope signature per §9.6) before the
+  challenge signature check; results are cached per the origin-controlled
+  `cacheNotValidBefore/After` window. Unreachable foreign servers answer
+  **502**, verification failures **403**. The completion handler identifies
+  the solved challenge by verifying the signature against every
+  outstanding, unexpired, still-unused trial (the wire body carries no
+  challenge reference — see drift note 13). FSATs are stored hashed
+  (sha-256), and a new key trial against the same certificate REPLACES the
+  active FSAT (§6.4 "one active access token per session").
+- **Dev/test federation knobs** (`[s2s]` in cacophony.toml): `host_overrides`
+  maps domains to explicit base URLs so loopback instances can federate
+  without DNS; `allow_plain_http` permits plain http:// for non-loopback
+  origins. Loopback origins may always use plain http. Both are off by
+  default; production federation is https + DNS.
 - **v0.3.1 bugfix round** (found in external review, all regression-tested):
   login-error pages now ship a matching fresh CSRF cookie (retry after a
   wrong password works); logging in as a different account over a live

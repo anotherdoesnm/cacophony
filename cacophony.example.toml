@@ -8,7 +8,9 @@ SPDX-License-Identifier: MPL-2.0
 # The server also reads CACOPHONY_* environment variables as overrides:
 #   CACOPHONY_PORT, CACOPHONY_HOST, CACOPHONY_DATA, CACOPHONY_DOMAIN,
 #   CACOPHONY_PUBLIC_BASE_URL, CACOPHONY_ISSUER, CACOPHONY_DEV_LOGIN,
-#   CACOPHONY_ADMIN_USERNAME, CACOPHONY_ADMIN_PASSWORD, CACOPHONY_CONFIG
+#   CACOPHONY_ADMIN_USERNAME, CACOPHONY_ADMIN_PASSWORD, CACOPHONY_CONFIG,
+#   CACOPHONY_KEYTRIAL_TTL_S, CACOPHONY_S2S_ALLOW_HTTP,
+#   CACOPHONY_S2S_TIMEOUT_MS, CACOPHONY_S2S_HOST_OVERRIDES (JSON)
 
 [server]
 # The domain part of every FID hosted here (helena@<domain>).
@@ -47,6 +49,8 @@ web_session_ttl_s = 604800
 challenge_ttl_s = 600
 # max_auth_age advertised in sensitive-action challenges (spec §6.6.1: use 120).
 max_auth_age_s = 120
+# Key-trial challenge string lifetime, seconds (spec §6.6.2/§4.6 "expires").
+keytrial_ttl_s = 300
 # Cookie Secure attribute: "auto" (from issuer scheme) | true | false.
 secure_cookies = "auto"
 
@@ -76,3 +80,17 @@ quota_bytes = 1073741824
 # The beta.13-era OpenAPI default is 64; RawR export filenames in spec §12.7
 # (64 hex chars + extension) can exceed that, so we default to 128.
 max_rid_chars = 128
+
+[s2s]
+# Outbound server-to-server federation (spec §5.2/§6.8/§9.6): well-known
+# discovery + foreign server/actor ID-Cert fetching and verification.
+# Loopback origins are always allowed to use plain http; everything else
+# must be https unless allow_plain_http is set (dev/test only!).
+allow_plain_http = false
+# Per-request timeout for outbound federation fetches, milliseconds.
+timeout_ms = 8000
+# Dev/test only: map foreign domains to explicit base URLs so loopback
+# instances can federate without DNS, e.g.
+#   [s2s.host_overrides]
+#   "friend.example.net" = "http://127.0.0.1:8478"
+[s2s.host_overrides]

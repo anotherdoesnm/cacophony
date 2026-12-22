@@ -3,16 +3,18 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { Hono } from "hono";
-import { X509Certificate } from "node:crypto";
+import { X509Certificate, verify as nodeVerify } from "node:crypto";
 import type { CacophonyConfig } from "../config.js";
 import type { ServerIdentity } from "../idcert/ca.js";
 import { serialDecimal, signBytes, toHex } from "../idcert/ca.js";
 import { issueActorIdCert, CsrError } from "../idcert/issue.js";
 import type { SessionStore } from "../sessions/store.js";
+import type { ForeignSessionStore } from "../sessions/foreign.js";
 import { requireAuth } from "../sessions/auth.js";
 import type { EventBus } from "../events/bus.js";
 import { parseFid, sameSessionId, type CacheableIDCert } from "../types.js";
 import type { SensitiveValidation } from "../oidc/sensitive.js";
+import { FederationClient, S2sError, type ForeignActorCert } from "../s2s/federation.js";
 
 const CORE_BASE = "/.p2/core/v1";
 
@@ -75,11 +77,11 @@ async function cacheableIdCert(
   };
 }
 
-/** Local registry entry for the §4.4 transparency route. */
+/** Local registry entry for the §4.6 transparency route. */
 interface KeyTrialEntry {
   trial: string;
   expires: number;
-  completions: unknown[];
+  completions: Array<{ fid: string; serialNumber: number; signature: string }>;
 }
 
 function pushCert(actorCerts: Map<string, ActorCertRecord[]>, fid: string, rec: ActorCertRecord): void {
@@ -107,7 +109,11 @@ export interface SensitiveGate {
  *   GET  /idcert/server                 — server ID-Cert as CacheableIDCert
  *   GET  /idcert/actor/:fid             — actor certificates as CacheableIDCert[]
  *   GET  /session/auth                  — key trial challenge string (§6.8, §4.6)
- *   POST /session/auth                  — key trial completion (foreign actors; s2s in M2)
+ *   POST /session/auth                  — key trial completion: foreign actor
+ *                                         proves key possession; we fetch +
+ *                                         verify their ID-Cert chain from the
+ *                                         foreign home server (outbound s2s,
+ *                                         §6.8 steps 8-10) and mint an FSAT
  *   GET  /keytrial/:fid                 — transparency registry of completed trials (§4.6)
  *   GET  /sessions                      — session records of the authenticated actor
  *   DELETE /session                     — revoke the current session
@@ -117,6 +123,8 @@ export function coreRoute(
   config: CacophonyConfig,
   identity: ServerIdentity,
   sessions: SessionStore,
+  foreignSessions: ForeignSessionStore,
+  federation: FederationClient,
   events: EventBus,
   actorCerts: Map<string, ActorCertRecord[]>,
   keyTrials: Map<string, KeyTrialEntry>,
@@ -172,6 +180,14 @@ export function coreRoute(
 
   const initialIssuanceHandler = async (c: any) => {
     const auth = c.get("auth");
+    // A foreign server MUST NOT issue ID-Certs for another server's actor
+    // (spec §6.8/§12: the home server's job, exclusively).
+    if (auth.origin === "foreign") {
+      return c.json(
+        { error: "foreign actors receive ID-Certs from their home server, not from this server (spec §6.8)" },
+        403,
+      );
+    }
     const internal = sessions.getInternal(auth.token);
     if (!internal) return c.json({ error: "invalid or revoked session token" }, 401);
 
@@ -249,11 +265,17 @@ export function coreRoute(
 
   // The prose (§6.7 diagram) uses POST /idcert/generate; the beta.13-era
   // OpenAPI snapshot uses POST /idcert. Serve both spellings.
-  route.post(`${CORE_BASE}/idcert`, requireAuth(sessions), initialIssuanceHandler);
-  route.post(`${CORE_BASE}/idcert/generate`, requireAuth(sessions), initialIssuanceHandler);
+  route.post(`${CORE_BASE}/idcert`, requireAuth(sessions, foreignSessions), initialIssuanceHandler);
+  route.post(`${CORE_BASE}/idcert/generate`, requireAuth(sessions, foreignSessions), initialIssuanceHandler);
 
-  route.put(`${CORE_BASE}/idcert`, requireAuth(sessions), async (c) => {
+  route.put(`${CORE_BASE}/idcert`, requireAuth(sessions, foreignSessions), async (c) => {
     const auth = c.get("auth");
+    if (auth.origin === "foreign") {
+      return c.json(
+        { error: "foreign actors receive ID-Certs from their home server, not from this server (spec §6.8)" },
+        403,
+      );
+    }
     const internal = sessions.getInternal(auth.token);
     if (!internal) return c.json({ error: "invalid or revoked session token" }, 401);
 
@@ -334,15 +356,14 @@ export function coreRoute(
   });
 
   // --- Key trials (spec §4.6 + §6.8) ----------------------------------------
-  // GET /session/auth issues a challenge string; the actor signs the entire
-  // JCS string with their private identity key and would POST the completion
-  // to POST /session/auth. Completing a trial against a FOREIGN actor
-  // requires fetching + validating their ID-Cert chain from their home server
-  // (outbound s2s, milestone M2) — v0 rejects foreign completions with 501 and
-  // local completions with 400 (local actors authenticate via witnessed OIDC,
-  // not the foreign-server flow).
+  // GET /session/auth issues a challenge string; the actor validates it
+  // (context + requesting_server == this server's FQDN) and signs the entire
+  // JCS string with their private identity key. POST /session/auth completes
+  // the trial: we fetch + verify the actor's ID-Cert chain from their home
+  // server (outbound s2s, §6.8 steps 8-10) and mint an FSAT. Local actors
+  // use the witnessed OIDC flow instead (§6.7) — 400 for them here.
   route.get(`${CORE_BASE}/session/auth`, (c) => {
-    const expires = Math.floor(Date.now() / 1000) + 300;
+    const expires = Math.floor(Date.now() / 1000) + config.auth.keytrial_ttl_s;
     const challenge: Record<string, string | number> = {
       context: KEYTRIAL_CONTEXT,
       requesting_server: config.server.domain,
@@ -361,7 +382,8 @@ export function coreRoute(
     if (!body?.signature || !body.fid || body.serialNumber === undefined) {
       return c.json({ error: "body must be { signature, fid, serialNumber }" }, 400);
     }
-    const parsedFid = parseFid(body.fid.toLowerCase());
+    const fid = body.fid.toLowerCase();
+    const parsedFid = parseFid(fid);
     if (!parsedFid) return c.json({ error: "malformed federation ID" }, 400);
     if (parsedFid.domain === config.server.domain) {
       return c.json(
@@ -369,43 +391,123 @@ export function coreRoute(
         400,
       );
     }
-    return c.json(
-      { error: "verifying foreign ID-Certs requires outbound s2s fetching (planned milestone)" },
-      501,
-    );
+
+    // The signature is 64 raw Ed25519 bytes: hex (128 chars) or base64.
+    let signature: Buffer;
+    if (/^[0-9a-fA-F]{128}$/.test(body.signature)) {
+      signature = Buffer.from(body.signature, "hex");
+    } else {
+      try {
+        signature = Buffer.from(body.signature, "base64");
+      } catch {
+        signature = Buffer.alloc(0);
+      }
+    }
+    if (signature.length !== 64) {
+      return c.json({ error: "signature must be 64 bytes of Ed25519, hex or base64 encoded" }, 400);
+    }
+    let wantedSerial: bigint;
+    try {
+      wantedSerial = BigInt(String(body.serialNumber));
+    } catch {
+      return c.json({ error: "serialNumber must be an integer (decimal)" }, 400);
+    }
+
+    // §6.8 steps 8-10: fetch the actor's ID-Cert from their home server and
+    // verify it fully (chain, pDN, validity, cache envelope, §9.7.1).
+    let actorCerts: ForeignActorCert[];
+    try {
+      actorCerts = await federation.getActorCerts(fid);
+    } catch (error) {
+      if (error instanceof S2sError) {
+        // Unreachable foreign server: not the actor's fault, and not a
+        // decision about their identity — 502. Verification failures
+        // (wrong DCs, bad chain, forged cache envelope): 403.
+        const status = error.kind === "unreachable" ? 502 : 403;
+        return c.json({ error: `foreign home server for ${parsedFid.domain}: ${error.message}` }, status);
+      }
+      throw error;
+    }
+    const cert = actorCerts.find((candidate) => BigInt(candidate.serialDecimal) === wantedSerial);
+    if (!cert) {
+      return c.json(
+        { error: "no valid, non-invalidated ID-Cert with this serial exists on the actor's home server" },
+        403,
+      );
+    }
+
+    // Identify which outstanding challenge string this signature solves:
+    // verify it against every unexpired, still-unused trial we issued (§4.6).
+    // The trial strings are unique, so exactly one can match — replaying a
+    // completed trial is impossible because completed trials are skipped.
+    const now = Math.floor(Date.now() / 1000);
+    let matched: KeyTrialEntry | null = null;
+    for (const entry of keyTrials.values()) {
+      if (entry.expires < now || entry.completions.length > 0) continue;
+      const solved = nodeVerify(null, Buffer.from(entry.trial, "utf8"), cert.cert.publicKey, signature);
+      if (solved) {
+        matched = entry;
+        break;
+      }
+    }
+    if (!matched) {
+      return c.json(
+        { error: "signature does not solve any outstanding, unexpired, still-unused challenge string" },
+        403,
+      );
+    }
+
+    // Mint the FSAT (spec §6.8: generate token, hash and store it).
+    const minted = foreignSessions.createSession(fid, cert.sessionId, cert.serialDecimal);
+    matched.completions.push({ fid, serialNumber: Number(wantedSerial), signature: toHex(signature) });
+    events.publish({ kind: "session.created", fid, sessionId: cert.sessionId });
+    return c.json({ fsat: minted.token, session: minted.record }, 200);
   });
 
-  // Transparency registry (spec §4.6): only completed trials whose
-  // expiration has passed are fetchable.
+  // Transparency registry (spec §4.6): completed trials become public once
+  // their expiry has passed, scoped to the completing actor's FID.
   route.get(`${CORE_BASE}/keytrial/:fid`, (c) => {
     const fid = c.req.param("fid")!.toLowerCase();
     if (!parseFid(fid)) return c.json({ error: "malformed federation ID" }, 400);
     const now = Math.floor(Date.now() / 1000);
     const result = [];
     for (const entry of keyTrials.values()) {
-      if (entry.expires >= now || entry.completions.length === 0) continue;
-      result.push({ keyTrial: { trial: entry.trial, expires: String(entry.expires) }, keyTrialCompletion: entry.completions });
+      if (entry.expires >= now) continue;
+      const completions = entry.completions.filter((completion) => completion.fid === fid);
+      if (completions.length === 0) continue;
+      result.push({ keyTrial: { trial: entry.trial, expires: String(entry.expires) }, keyTrialCompletion: completions });
     }
     if (result.length === 0) return c.body(null, 204);
     return c.json(result);
   });
 
   // --- Session management ----------------------------------------------------
-  route.get(`${CORE_BASE}/sessions`, requireAuth(sessions), (c) => {
+  // HSAT sessions for home actors (§6.7); FSAT sessions for foreign actors
+  // (§6.8). Both are opaque bearer tokens; the actor's domain decides which
+  // store owns the session.
+  route.get(`${CORE_BASE}/sessions`, requireAuth(sessions, foreignSessions), (c) => {
     const auth = c.get("auth");
-    return c.json(sessions.listSessions(auth.fid));
+    return c.json(
+      auth.origin === "foreign"
+        ? foreignSessions.listSessions(auth.fid)
+        : sessions.listSessions(auth.fid),
+    );
   });
 
-  route.delete(`${CORE_BASE}/session`, requireAuth(sessions), (c) => {
+  route.delete(`${CORE_BASE}/session`, requireAuth(sessions, foreignSessions), (c) => {
     const auth = c.get("auth");
-    sessions.revokeCurrent(auth.token);
-    return c.body(null, 204);
+    const ok =
+      auth.origin === "foreign"
+        ? foreignSessions.revokeCurrent(auth.token)
+        : sessions.revokeCurrent(auth.token);
+    return ok ? c.body(null, 204) : c.json({ error: "session not found" }, 404);
   });
 
-  route.delete(`${CORE_BASE}/session/:sessionId`, requireAuth(sessions), (c) => {
+  route.delete(`${CORE_BASE}/session/:sessionId`, requireAuth(sessions, foreignSessions), (c) => {
     const auth = c.get("auth");
     const sessionId = c.req.param("sessionId")!;
-    const ok = sessions.revokeById(auth!.fid, sessionId);
+    const ok =
+      sessions.revokeById(auth!.fid, sessionId) || foreignSessions.revokeById(auth!.fid, sessionId);
     return ok ? c.body(null, 204) : c.json({ error: "session not found" }, 404);
   });
 

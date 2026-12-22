@@ -3,10 +3,10 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * End-to-end smoke + beta.16 conformance test: boots two servers on free
- * ports with fresh temp data dirs, then exercises the whole v0.3.0 slice:
+ * End-to-end smoke + beta.16 conformance test: boots three servers on free
+ * ports with fresh temp data dirs, then exercises the whole v0.4.0 slice:
  *
- *   MAIN INSTANCE (real OIDC, dev login OFF):
+ *   MAIN INSTANCE, domain cacophony.test (real OIDC, dev login OFF):
  *   well-known (§5.2) -> openid-configuration + jwks (embedded IdP) ->
  *   authorize PKCE S256 -> login (scrypt accounts, CSRF, rate limit) ->
  *   consent -> one-time code -> /token exchange (PKCE, code single-use,
@@ -16,8 +16,15 @@
  *   signature, expired nonce, stale auth_time) -> same-key renewal (§9.1) ->
  *   key trial challenge strings (§4.6) -> RawR (§12.6) -> logout, revocation.
  *
- *   SECOND INSTANCE (CACOPHONY_DEV_LOGIN=1): the dev-login backdoor checks
- *   (off by default on the main instance -> 404) + bootstrap admin.
+ *   HOME-A INSTANCE (domain homea.test, CACOPHONY_DEV_LOGIN=1): the actor's
+ *   home server for the M2 federation slice — mints an actor ID-Cert on
+ *   homea.test which the MAIN instance then fetches + verifies over outbound
+ *   s2s to complete a key trial (§6.8): FSAT minted, foreign session usable
+ *   (sessions list, RawR allowlist read, revocation), unreachable/evil
+ *   foreign servers rejected (502/403), transparency registry (§4.6).
+ *
+ *   STUB SERVER: impersonates a foreign home server whose server ID-Cert DCs
+ *   do not match its domain — must be rejected (§5.2 rule 5).
  *
  * Run: npm run smoke
  */
@@ -25,6 +32,7 @@
 import "reflect-metadata";
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
+import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, statSync, existsSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -46,6 +54,10 @@ const SMOKE_MAX_AUTH_AGE = 6;
 const SMOKE_CHALLENGE_TTL = 2;
 const SMOKE_CODE_TTL = 1;
 const SMOKE_RATE_LIMIT = 3;
+/** Key-trial challenge TTL (§4.6 expires) — short so expiry is testable. */
+const SMOKE_KEYTRIAL_TTL = 3;
+/** Domain of the actor's HOME server instance in the s2s tests. */
+const HOME_A = "homea.test";
 
 const HELENA = { username: "helena", password: "helena-pass-9" };
 const MALTE = { username: "malte", password: "malte-pass-7" };
@@ -65,6 +77,25 @@ function check(name: string, condition: boolean, detail = ""): void {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolvePromise) => setTimeout(resolvePromise, ms));
+}
+
+/**
+ * Kill a spawned server AND its whole process group: `npx tsx src/index.ts`
+ * spawns grandchild node processes that a plain child.kill() leaves behind.
+ * Leaked servers from repeated smoke runs starve the box (observed: OOM
+ * aborts in later runs). The children are spawned detached, so each is its
+ * own process group and negative-PID kill takes the entire tree down.
+ */
+function killTree(child: ReturnType<typeof spawn>): void {
+  try {
+    if (child.pid) process.kill(-child.pid, "SIGKILL");
+  } catch {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // already gone
+    }
+  }
 }
 
 async function freePort(): Promise<number> {
@@ -381,9 +412,15 @@ async function postToken(
 }
 
 async function main(): Promise<void> {
+  let stubServer: HttpServer | null = null;
   const dataDir = mkdtempSync(join(tmpdir(), "cacophony-smoke-"));
   const dataDir2 = mkdtempSync(join(tmpdir(), "cacophony-smoke2-"));
-  console.log(`\ncacophony smoke test v0.3.1 (data: ${dataDir}, dev instance: ${dataDir2})\n`);
+  console.log(`\ncacophony smoke test v0.4.0 (data: ${dataDir}, home-a instance: ${dataDir2})\n`);
+
+  // Ports first: the main instance's [s2s.host_overrides] must point at the
+  // home-a instance and the stub server, so their ports need to be known
+  // before the config file is written.
+  const [port, port2, stubPort] = await Promise.all([freePort(), freePort(), freePort()]);
 
   // Pre-seed accounts (users.json is the account store; login is scrypt-verified).
   const now = Math.floor(Date.now() / 1000);
@@ -410,18 +447,26 @@ async function main(): Promise<void> {
       `login_rate_limit_max = ${SMOKE_RATE_LIMIT}`,
       `challenge_ttl_s = ${SMOKE_CHALLENGE_TTL}`,
       `max_auth_age_s = ${SMOKE_MAX_AUTH_AGE}`,
+      `keytrial_ttl_s = ${SMOKE_KEYTRIAL_TTL}`,
       ``,
       `[oidc]`,
       `code_ttl_s = ${SMOKE_CODE_TTL}`,
       `redirect_uris = ["${REDIRECT_URI}", "http://localhost/cb"]`,
       ``,
+      `# Dev/test federation plumbing (spec §5.2/§6.8): the home-a instance`,
+      `# federates without DNS; unreachable.test is a dead port; evil.test is`,
+      `# the impersonating stub server started later in this run.`,
+      `[s2s.host_overrides]`,
+      `"${HOME_A}" = "http://127.0.0.1:${port2}"`,
+      `"unreachable.test" = "http://127.0.0.1:1"`,
+      `"evil.test" = "http://127.0.0.1:${stubPort}"`,
+      ``,
     ].join("\n"),
   );
 
-  const [port, port2] = await Promise.all([freePort(), freePort()]);
-
   const child = spawn("npx", ["tsx", "src/index.ts"], {
     cwd: join(import.meta.dirname, ".."),
+    detached: true,
     env: {
       ...process.env,
       CACOPHONY_CONFIG: smokeToml,
@@ -437,10 +482,12 @@ async function main(): Promise<void> {
   delete child2Env["CACOPHONY_CONFIG"];
   const child2 = spawn("npx", ["tsx", "src/index.ts"], {
     cwd: join(import.meta.dirname, ".."),
+    detached: true,
     env: {
       ...child2Env,
       CACOPHONY_DATA: dataDir2,
       CACOPHONY_PORT: String(port2),
+      CACOPHONY_DOMAIN: HOME_A,
       CACOPHONY_DEV_LOGIN: "1",
       CACOPHONY_ADMIN_USERNAME: "bootstrapadmin",
       CACOPHONY_ADMIN_PASSWORD: "bootstrap-pass-123",
@@ -1138,9 +1185,13 @@ async function main(): Promise<void> {
     const trialForeign = await fetch(`${core}/session/auth`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ signature: "a".repeat(128), fid: "you@other.example", serialNumber: 1 }),
+      body: JSON.stringify({ signature: "a".repeat(128), fid: "you@unreachable.test", serialNumber: 1 }),
     });
-    check("POST /session/auth: foreign verification deferred (501, s2s milestone)", trialForeign.status === 501);
+    check(
+      "POST /session/auth: unreachable foreign home server -> 502 (mapped host override is a dead port)",
+      trialForeign.status === 502,
+      `status=${trialForeign.status}`,
+    );
 
     // --- RawR (spec §12.6 + OpenAPI error contract) -------------------------------------
     const accessPublic = encodeURIComponent(JSON.stringify({ private: false, public: true }));
@@ -1481,6 +1532,268 @@ async function main(): Promise<void> {
       `auth_time=${staleDetail}`,
     );
 
+    // --- M2: outbound s2s federation + key-trial completion (spec §6.8) ----------
+    // The home-a instance (child2, domain homea.test) is the actor's HOME
+    // server; this main instance is the FOREIGN server they authenticate on.
+    // Everything below goes over the wire between the two instances.
+
+    // 1. On homea: mint an HSAT + actor ID-Cert for helena@homea.test.
+    const homeaLogin = await fetch(`${devBase}/.p2/dev/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fid: `helena@${HOME_A}` }),
+    });
+    const homeaJson = (await homeaLogin.json()) as { hsat?: string };
+    const homeaAuth = { Authorization: `Bearer ${homeaJson.hsat}` };
+    const csrA = await generateCsr(`helena@${HOME_A}`, "smoke-m2-session-01");
+    const issueA = await fetch(`${devBase}/.p2/core/v1/idcert/generate`, {
+      method: "POST",
+      headers: { ...homeaAuth, "Content-Type": "text/plain" },
+      body: csrA.csrPem,
+    });
+    const issueAJson = (await issueA.json()) as { idCert?: string };
+    check(
+      "home-a instance issues the actor ID-Cert (its own CA, dev login)",
+      issueA.status === 201 && Boolean(issueAJson.idCert),
+      `status=${issueA.status}`,
+    );
+    const certA = new X509Certificate(issueAJson.idCert!);
+    const serialA = BigInt(`0x${certA.serialNumber}`).toString(10);
+
+    // 2. Full key trial on this instance: challenge -> sign with the actor's
+    //    private key -> completion; the server must fetch + verify the cert
+    //    chain from homea over outbound s2s and mint an FSAT (§6.8).
+    const chalM2 = await fetch(`${core}/session/auth`);
+    const chalM2Json = (await chalM2.json()) as { trial?: string };
+    const sigM2 = await crypto.subtle.sign("Ed25519", csrA.keys.privateKey, Buffer.from(chalM2Json.trial!, "utf8"));
+    const sigM2Hex = Buffer.from(sigM2).toString("hex");
+    const completeM2 = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signature: sigM2Hex, fid: `helena@${HOME_A}`, serialNumber: Number(serialA) }),
+    });
+    const completeM2Json = (await completeM2.json()) as {
+      fsat?: string;
+      session?: { sessionId?: string; idCertSerial?: number; initialIdCertIssued?: boolean };
+    };
+    check(
+      "POST /session/auth: full s2s key trial -> 200 + FSAT + bound foreign session (§6.8)",
+      completeM2.status === 200 &&
+        typeof completeM2Json.fsat === "string" &&
+        completeM2Json.session?.sessionId === "smoke-m2-session-01" &&
+        completeM2Json.session?.idCertSerial === Number(serialA) &&
+        completeM2Json.session?.initialIdCertIssued === true,
+      JSON.stringify({ status: completeM2.status, session: completeM2Json.session }),
+    );
+    const fsatAuth = { Authorization: `Bearer ${completeM2Json.fsat}` };
+
+    // 3. The FSAT authenticates the foreign actor on authenticated routes.
+    const foreignSessionsResp = await fetch(`${core}/sessions`, { headers: fsatAuth });
+    const foreignSessionsJson = (await foreignSessionsResp.json()) as Array<{ sessionId?: string }>;
+    check(
+      "FSAT lists the foreign session via GET /sessions (session never pending)",
+      foreignSessionsResp.status === 200 &&
+        foreignSessionsJson.some((s) => s.sessionId === "smoke-m2-session-01"),
+      JSON.stringify(foreignSessionsJson),
+    );
+
+    // 4. Home-server-only actions stay home-only for foreign actors.
+    const foreignCsr = await generateCsr(`helena@${HOME_A}`, "smoke-m2-session-02");
+    const foreignIssue = await fetch(`${core}/idcert/generate`, {
+      method: "POST",
+      headers: { ...fsatAuth, "Content-Type": "text/plain" },
+      body: foreignCsr.csrPem,
+    });
+    check("foreign actor cannot receive ID-Certs here (403, §6.8)", foreignIssue.status === 403);
+    const foreignUpload = await fetch(`${core}/resource/foreign-upload.txt?resourceAccessProperties=${accessPublic}`, {
+      method: "POST",
+      headers: { ...fsatAuth, "Content-Type": "text/plain" },
+      body: "foreign upload",
+    });
+    check(
+      "foreign actor cannot upload RawR on this instance (UPLOAD_FORBIDDEN, §7.3.1)",
+      foreignUpload.status === 403 && (await foreignUpload.text()) === "UPLOAD_FORBIDDEN",
+    );
+
+    // 5. RawR ACLs federate: a locally-owned private resource allowlisting the
+    //    foreign actor is readable with their FSAT — and stays ambiguous-404
+    //    for everyone else.
+    const accessFriend = encodeURIComponent(
+      JSON.stringify({ private: true, public: false, allowlist: [`helena@${HOME_A}`] }),
+    );
+    const friendResp = await fetch(`${core}/resource/for-friend.bin?resourceAccessProperties=${accessFriend}`, {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "application/octet-stream" },
+      body: "secret for my friend",
+    });
+    const friendRead = await fetch(`${core}/resource/for-friend.bin`, { headers: fsatAuth });
+    const friendAnonymous = await fetch(`${core}/resource/for-friend.bin`);
+    check(
+      "allowlisted foreign actor reads the private resource with the FSAT; anonymous gets the ambiguous 404",
+      friendResp.status === 204 &&
+        friendRead.status === 200 &&
+        (await friendRead.text()) === "secret for my friend" &&
+        friendAnonymous.status === 404,
+      `upload=${friendResp.status} read=${friendRead.status} anon=${friendAnonymous.status}`,
+    );
+
+    // 6. Negative: replayed completion (same trial, same signature) is dead.
+    const replayM2 = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signature: sigM2Hex, fid: `helena@${HOME_A}`, serialNumber: Number(serialA) }),
+    });
+    check("replayed key trial completion -> 403 (trials are single-use)", replayM2.status === 403);
+
+    // 7. Negative: corrupted signature over a fresh trial.
+    const chalM2b = await fetch(`${core}/session/auth`);
+    const chalM2bJson = (await chalM2b.json()) as { trial?: string };
+    const sigM2b = await crypto.subtle.sign("Ed25519", csrA.keys.privateKey, Buffer.from(chalM2bJson.trial!, "utf8"));
+    const sigM2bHex = Buffer.from(sigM2b).toString("hex");
+    const corruptedHex = (sigM2bHex.startsWith("0") ? "1" : "0") + sigM2bHex.slice(1);
+    const badSig = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signature: corruptedHex, fid: `helena@${HOME_A}`, serialNumber: Number(serialA) }),
+    });
+    check("corrupted key-trial signature -> 403", badSig.status === 403);
+
+    // 8. Negative: unknown certificate serial (fresh trial, valid signature,
+    //    serial that does not exist on the home server).
+    const chalM2c = await fetch(`${core}/session/auth`);
+    const chalM2cJson = (await chalM2c.json()) as { trial?: string };
+    const sigM2c = await crypto.subtle.sign("Ed25519", csrA.keys.privateKey, Buffer.from(chalM2cJson.trial!, "utf8"));
+    const unknownSerial = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        signature: Buffer.from(sigM2c).toString("hex"),
+        fid: `helena@${HOME_A}`,
+        serialNumber: Number(serialA) + 12345,
+      }),
+    });
+    check("unknown certificate serial on the home server -> 403", unknownSerial.status === 403);
+
+    // 9. Negative: expired challenge (keytrial_ttl_s = 3): fetch, wait, sign
+    //    and submit — the trial is gone.
+    const chalM2d = await fetch(`${core}/session/auth`);
+    const chalM2dJson = (await chalM2d.json()) as { trial?: string };
+    await sleep(SMOKE_KEYTRIAL_TTL * 1000 + 1200);
+    const sigM2d = await crypto.subtle.sign("Ed25519", csrA.keys.privateKey, Buffer.from(chalM2dJson.trial!, "utf8"));
+    const expiredTrial = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        signature: Buffer.from(sigM2d).toString("hex"),
+        fid: `helena@${HOME_A}`,
+        serialNumber: Number(serialA),
+      }),
+    });
+    check("expired key-trial challenge -> 403 (§4.6 expires)", expiredTrial.status === 403);
+
+    // 10. A second completed trial REPLACES the active FSAT for the same
+    //     certificate (§6.4: one active access token per session).
+    const chalM2e = await fetch(`${core}/session/auth`);
+    const chalM2eJson = (await chalM2e.json()) as { trial?: string };
+    const sigM2e = await crypto.subtle.sign("Ed25519", csrA.keys.privateKey, Buffer.from(chalM2eJson.trial!, "utf8"));
+    const completeM2e = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        signature: Buffer.from(sigM2e).toString("hex"),
+        fid: `helena@${HOME_A}`,
+        serialNumber: Number(serialA),
+      }),
+    });
+    const completeM2eJson = (await completeM2e.json()) as { fsat?: string };
+    const fsat2Auth = { Authorization: `Bearer ${completeM2eJson.fsat}` };
+    const oldFsatResp = await fetch(`${core}/sessions`, { headers: fsatAuth });
+    const newFsatsResp = await fetch(`${core}/sessions`, { headers: fsat2Auth });
+    const newFsatsJson = (await newFsatsResp.json()) as Array<{ sessionId?: string }>;
+    check(
+      "second key trial for the same cert replaces the FSAT (§6.4 one active token per session)",
+      completeM2e.status === 200 &&
+        oldFsatResp.status === 401 &&
+        newFsatsResp.status === 200 &&
+        newFsatsJson.filter((s) => s.sessionId === "smoke-m2-session-01").length === 1,
+      `second=${completeM2e.status} oldFsat=${oldFsatResp.status}`,
+    );
+
+    // 11. Revocation of the foreign session by session id (from the owner).
+    const revokeForeign = await fetch(`${core}/session/smoke-m2-session-01`, {
+      method: "DELETE",
+      headers: fsat2Auth,
+    });
+    const deadFsat = await fetch(`${core}/sessions`, { headers: fsat2Auth });
+    check(
+      "DELETE /session/{id} revokes the foreign session; the FSAT dies synchronously",
+      revokeForeign.status === 204 && deadFsat.status === 401,
+      `revoke=${revokeForeign.status} after=${deadFsat.status}`,
+    );
+
+    // 12. §4.6 transparency registry: completed trials for this actor are
+    //     publicly verifiable after expiry; other actors see nothing. (Both
+    //     completed trials — steps 2 and 10 — must have expired first.)
+    await sleep(SMOKE_KEYTRIAL_TTL * 1000 + 2500);
+    const registryM2 = await fetch(`${core}/keytrial/helena@${HOME_A}`);
+    const registryM2Json = (await registryM2.json().catch(() => null)) as
+      | Array<{ keyTrial?: { trial?: string }; keyTrialCompletion?: Array<{ fid?: string; signature?: string }> }>
+      | null;
+    const registryOther = await fetch(`${core}/keytrial/malte@cacophony.test`);
+    check(
+      "GET /keytrial/{fid}: completed trials public after expiry, scoped to the actor; others see 204",
+      registryM2.status === 200 &&
+        (registryM2Json?.length ?? 0) >= 2 &&
+        registryM2Json!.every(
+          (entry) =>
+            (entry.keyTrialCompletion?.length ?? 0) > 0 &&
+            entry.keyTrialCompletion!.every((k) => k.fid === `helena@${HOME_A}`) &&
+            /^[0-9a-f]{128}$/.test(entry.keyTrialCompletion![0]!.signature ?? ""),
+        ) &&
+        registryOther.status === 204,
+      JSON.stringify(registryM2Json),
+    );
+
+    // 13. Negative: a foreign server whose ID-Cert DCs do not match its domain
+    //     (§5.2 rule 5) must never be trusted. The stub serves the MAIN
+    //     instance's genuine server ID-Cert (DCs = cacophony.test) under the
+    //     domain evil.test — chain and signature are fine, the DCs are not.
+    const mainEnvelope = await (await fetch(`${core}/idcert/server`)).json();
+    const stubReady = new Promise<void>((resolveStub) => {
+      stubServer = createHttpServer((req, res) => {
+        const url = req.url ?? "";
+        if (url === "/.well-known/polyproto-core") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              api: `http://127.0.0.1:${stubPort}/.p2/core/`,
+              oidc_discovery: `http://127.0.0.1:${stubPort}/.well-known/openid-configuration`,
+            }),
+          );
+          return;
+        }
+        if (url === "/.p2/core/v1/idcert/server") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(mainEnvelope));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      stubServer!.listen(stubPort, "127.0.0.1", () => resolveStub());
+    });
+    await stubReady;
+    const evilTrial = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signature: "a".repeat(128), fid: `eve@evil.test`, serialNumber: 1 }),
+    });
+    check(
+      "foreign server cert with mismatching DC components is rejected (403, §5.2)",
+      evilTrial.status === 403,
+      `status=${evilTrial.status}`,
+    );
+
     // --- logout (M1) -------------------------------------------------------------------------
     const logoutPage = await jarFetch(jar, `${base}/logout`);
     const logoutHtml = await logoutPage.text();
@@ -1507,7 +1820,7 @@ async function main(): Promise<void> {
     const devLogin = await fetch(`${devBase}/.p2/dev/login`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ fid: "helena@cacophony.test", clientHint: "smoke-test" }),
+      body: JSON.stringify({ fid: `helena@${HOME_A}`, clientHint: "smoke-test" }),
     });
     const devLoginJson = (await devLogin.json()) as {
       hsat?: string;
@@ -1582,12 +1895,14 @@ async function main(): Promise<void> {
     );
 
     console.log(`\nresult: ${passed} passed, ${failed} failed\n`);
-    child.kill("SIGTERM");
-    child2.kill("SIGTERM");
+    killTree(child);
+    killTree(child2);
+    (stubServer as HttpServer | null)?.close();
     process.exit(failed > 0 ? 1 : 0);
   } finally {
-    child.kill("SIGTERM");
-    child2.kill("SIGTERM");
+    killTree(child);
+    killTree(child2);
+    (stubServer as HttpServer | null)?.close();
     rmSync(dataDir, { recursive: true, force: true });
     rmSync(dataDir2, { recursive: true, force: true });
   }

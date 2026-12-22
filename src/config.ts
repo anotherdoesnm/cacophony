@@ -39,6 +39,8 @@ export interface CacophonyConfig {
     challenge_ttl_s: number;
     /** max_auth_age advertised in sensitive-action challenges (§6.6.1: use 120). */
     max_auth_age_s: number;
+    /** Key-trial challenge string lifetime (§4.6 "expires"). */
+    keytrial_ttl_s: number;
     /** `auto` derives from public_base_url scheme; `true`/`false` force. */
     secure_cookies: "auto" | boolean;
   };
@@ -59,6 +61,14 @@ export interface CacophonyConfig {
     quota_bytes: number;
     /** Reported as `charLimit` in RID_TOO_LONG responses (uint8). */
     max_rid_chars: number;
+  };
+  s2s: {
+    /** Allow plain http:// for outbound federation requests (dev/test only). */
+    allow_plain_http: boolean;
+    /** Per-request timeout for outbound federation fetches. */
+    timeout_ms: number;
+    /** Dev/test: domain -> base URL map so loopback instances can federate without DNS. */
+    host_overrides: Record<string, string>;
   };
 }
 
@@ -85,6 +95,7 @@ const DEFAULTS: CacophonyConfig = {
     web_session_ttl_s: 7 * 24 * 3600,
     challenge_ttl_s: 600,
     max_auth_age_s: 120,
+    keytrial_ttl_s: 300,
     secure_cookies: "auto",
   },
   oidc: {
@@ -99,6 +110,11 @@ const DEFAULTS: CacophonyConfig = {
     enabled: true,
     quota_bytes: 1024 * 1024 * 1024,
     max_rid_chars: 128,
+  },
+  s2s: {
+    allow_plain_http: false,
+    timeout_ms: 8000,
+    host_overrides: {},
   },
 };
 
@@ -181,6 +197,30 @@ export function loadConfig(configPath?: string): CacophonyConfig {
   }
   if (process.env["CACOPHONY_ADMIN_PASSWORD"]) {
     config.auth.bootstrap_admin_password = process.env["CACOPHONY_ADMIN_PASSWORD"];
+  }
+  if (process.env["CACOPHONY_KEYTRIAL_TTL_S"]) {
+    config.auth.keytrial_ttl_s = Number(process.env["CACOPHONY_KEYTRIAL_TTL_S"]);
+  }
+
+  // --- [s2s] -----------------------------------------------------------------
+  const s2sAllowHttp = process.env["CACOPHONY_S2S_ALLOW_HTTP"]
+    ? boolEnv(process.env["CACOPHONY_S2S_ALLOW_HTTP"])
+    : null;
+  if (s2sAllowHttp !== null) {
+    config.s2s.allow_plain_http = s2sAllowHttp;
+  }
+  if (process.env["CACOPHONY_S2S_TIMEOUT_MS"]) {
+    config.s2s.timeout_ms = Number(process.env["CACOPHONY_S2S_TIMEOUT_MS"]);
+  }
+  if (process.env["CACOPHONY_S2S_HOST_OVERRIDES"]) {
+    try {
+      config.s2s.host_overrides = JSON.parse(process.env["CACOPHONY_S2S_HOST_OVERRIDES"]) as Record<
+        string,
+        string
+      >;
+    } catch {
+      console.error("[config] CACOPHONY_S2S_HOST_OVERRIDES is not valid JSON; ignoring");
+    }
   }
 
   // --- [oidc] ----------------------------------------------------------------

@@ -4,7 +4,7 @@ SPDX-FileCopyrightText: 2026 Cacophony contributors
 SPDX-License-Identifier: MPL-2.0
 -->
 
-# Cacophony v0.3.1 — polyproto-core v1.0-beta.16 conformance audit
+# Cacophony v0.4.0 — polyproto-core v1.0-beta.16 conformance audit
 
 Audited against **beta.16** of the polyproto-core specification
 (polyproto.org, `docs/protocols/core.md` of the
@@ -13,10 +13,10 @@ of 2026-12-22), cross-checked with the polyproto-sdk (codeberg.org/polyphony/
 polyproto-sdk @ main). The newest pre-compiled OpenAPI snapshot in
 [typespec-openapi](https://codeberg.org/polyphony/typespec-openapi) is still
 **beta.13-era** — it lags the prose by three betas, so the prose is the
-primary source here, as always. v0.3.1 is a bugfix round over the v0.3.0
-audit (login CSRF rotation, session replacement on account switch, file
-modes, JWT/CSR input hardening, `prompt=none`+`max_age`); every fix is
-covered by a regression check in the smoke suite.
+primary source here, as always. v0.4.0 adds the M2 s2s slice (outbound
+federation, `POST /session/auth` completion, FSATs) on top of the v0.3.0
+audit + the v0.3.1 bugfix round; every new behavior is covered by the smoke
+suite (now 117 checks, including a full cross-instance key trial).
 
 Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 **prose > SDK > stale OpenAPI** and note the discrepancy below.
@@ -47,13 +47,13 @@ Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 | §4.4 server cert CA=true + pathlen=0 + keyCertSign critical; actor cert CA=false/omitted, digitalSignature set, keyCertSign unset | **yes** | Smoke-verified via extension parsing. |
 | §4.5 JCS (RFC 8785) for anything signed | **yes** | Challenge strings; smoke re-serializes and compares byte-for-byte. |
 | §4.6 challenge strings: JCS `{context, requesting_server, nonce (32–256 printable), expires}` | **yes** | GET /session/auth. |
-| §4.6 challenge-protected routes with `X-P2-Challenge-String-Solution` header | **partial** | No route is challenge-protected in cacophony yet, so the header is unexercised; key-trial completion (`POST /session/auth`) still defers foreign verification to M2 (501). The transparency registry is served. |
+| §4.6 challenge-protected routes with `X-P2-Challenge-String-Solution` header | **partial** | No route is challenge-protected in cacophony yet, so the header is unexercised; key-trial completion (`POST /session/auth`) is fully implemented via the s2s flow. The transparency registry is served and scoped to the completing actor's FID. |
 
 ## 5. Discovery and Communication Conventions
 
 | Requirement | Status | Notes |
 | --- | --- | --- |
-| §5.2 `/.well-known/polyproto-core` GET `{api, oidc_discovery}`; `oidc_discovery` REQUIRED | **yes** | **Drift:** the stale beta.13 OpenAPI well-known snapshot still says `oidc_issuer`; beta.16 prose says `oidc_discovery` — we emit the prose field. The value points at the built-in provider's `/.well-known/openid-configuration` (OIDC Discovery 1.0). |
+| §5.2 `/.well-known/polyproto-core` GET `{api, oidc_discovery}`; `oidc_discovery` REQUIRED | **yes** (serving + fetching) | **Drift:** the stale beta.13 OpenAPI well-known snapshot still says `oidc_issuer`; beta.16 prose says `oidc_discovery` — we emit the prose field. The value points at the built-in provider's `/.well-known/openid-configuration` (OIDC Discovery 1.0). v0.4.0 also consumes the same endpoint outbound (`FederationClient.discover`) and enforces §5.2 rule 5 on fetched server ID-Certs: issuer DC components must equal the visible domain, otherwise the foreign server is rejected — smoke-tested with an impersonating stub. |
 | §5.2 visible/actual domain name rules | **yes** | `public_base_url` + server cert DCs; smoke checks the idcert/server issuer DCs. |
 | §5.3 WebSocket transport (§10 gateway) | **no** [M3] | Event-bus seam in place. |
 | §5.4 HTTP/1.1 | **yes** | node httpd. |
@@ -75,7 +75,7 @@ Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 | §6.6.2 client behavior: re-auth with `prompt=login`, `max_age=0`, `nonce`, `scope=openid` | **yes** | All four parameters supported and exercised in the smoke test (prompt=login forces re-authentication and refreshes `auth_time`; max_age honored). |
 | §6.6.3 validation: signature under JWKS, iss, aud (exactly the client id, additional audiences rejected), sub == session subject, nonce single-use + unexpired + matching, auth_time present and `now − auth_time ≤ max_auth_age`, exp | **yes** | Implemented in full; any failure → 403 (a JSON-null JWT header is a malformed proof → 403, regression-tested); the nonce is consumed before performing the action; failed proofs do **not** burn the nonce. **Deviation:** aud is the *public client's* client_id (the home server and OP are the same process in the embedded deployment — there is no separate "home server's OIDC client ID" toward itself). |
 | §6.7 witnessed login: HSAT after exchange; one initial ID-Cert per HSAT; additional issuance = sensitive action; same-key renewal not sensitive | **yes** | Renewal per §9.1. |
-| §6.8 foreign server authentication (GET /session/auth → challenge; POST completion → FSAT) | **partial** | GET implemented exactly; POST rejects local FIDs (400) and defers foreign verification (501) until outbound s2s (M2). |
+| §6.8 foreign server authentication (GET /session/auth → challenge; POST completion → FSAT) | **yes** | GET implemented exactly; POST now completes the full §6.8 flow: outbound fetch + verification of the actor's ID-Cert chain from their home server (§5.2 discovery, §9.6 cache envelopes, §9.7.1 freshness — invalidated and stale-window entries are dropped, fail closed), Ed25519 signature check over the challenge string, FSAT minted (stored hashed) and returned as `{fsat, session}`. Local FIDs still answer 400 (they belong to the witnessed OIDC flow, §6.7). Unreachable home server → 502; verification failure → 403. Foreign actors cannot receive ID-Certs here (403 — spec §6.8/§12: home server's exclusive job). |
 | §6.9 automated actor authentication (bots) | **no** [M3] | |
 | §6.10 device authorization flow (RFC 8628) | **no** [M2] | |
 | §6.11 NEW_SESSION visibility event | **no** [M3] | Needs the gateway; the event bus carries `session.created`. |
@@ -87,7 +87,7 @@ Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 | §9.1 renewal = same session id + same keying material; not sensitive; no allowance reset | **yes** | SPKI byte-comparison; session id match is case-insensitive per §3.2. |
 | §9.1 actor ID-Cert lifetime SHOULD ≤ 60 days | **yes** | Default `cert_validity_days = 60`. |
 | §9.2 early revocation of ID-Certs | **partial** | Session revocation works synchronously (§6.4.1); per-cert revocation as a sensitive action is M2. |
-| §9.6 CacheableIDCert: `idCertPem`, `invalidatedAt?`, `cacheNotValidBefore/After`, `cacheSignature` | **yes** | |
+| §9.6 CacheableIDCert: `idCertPem`, `invalidatedAt?`, `cacheNotValidBefore/After`, `cacheSignature` | **yes** (issuing + fetching) | Fetched foreign envelopes are verified: cacheSignature under the server key, serial/u64-string rules, window covering "now". Answers are cached until the origin-controlled `cacheNotValidAfter`. |
 | §9.6 cacheSignature = Ed25519 (hex) over `"{decimalSerial} {nvb} {nva}[ {invalidatedAt}]"`, single U+0020 separators, u64 timestamps as JSON strings | **yes** | Byte-identical to the SDK's `CacheableIdCert::verify` input; smoke verifies with an independent implementation. |
 | §9.4/§9.5 message signing/verification states | **n/a** | Client-side concerns; the issued certs are verified by the smoke test itself (chain + extensions). |
 
@@ -150,6 +150,17 @@ Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
     unvalidated redirect_uri values.
 12. Token-endpoint `client_hint` (non-standard, ≤128 chars) lets native
     clients label the session; browsers fall back to User-Agent.
+13. Key-trial completion wire shape (M2): the beta.16 prose diagram posts
+    `{ signature, federation_id, cert_serial }` without saying where it is
+    posted or how the signature is encoded; the beta.13-era OpenAPI models
+    `POST /session/auth` with `{ signature, fid, serialNumber }` — we follow
+    the OpenAPI keys, accept the 64-byte Ed25519 signature in **hex or
+    base64**, and return `{ fsat, session }` mirroring our `/token`
+    extension `{ hsat, session }`. The body carries no challenge-string
+    reference, so the server identifies the solved challenge by verifying
+    the signature against every outstanding, unexpired, still-unused trial —
+    trial uniqueness (§4.6) makes exactly one match possible, and replay of a
+    completed trial is thereby impossible.
 
 ## Not yet implemented (routes without handlers)
 
@@ -159,5 +170,14 @@ Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 profile routes — milestones M2/M3; see README for the plan.
 
 stimmgabel (the ecosystem conformance test suite) is not published yet —
-`npm run smoke` (103 checks) remains the executable conformance control, plus
+`npm run smoke` (117 checks) remains the executable conformance control, plus
 `scripts/openssl_check.ts` for DER-level inspection of issued certificates.
+The M2 slice is smoke-tested across two live cacophony instances (the actor's
+home server issues the real cert; the authenticating server fetches and
+verifies it over HTTP). Cross-implementation testing against
+[sonata](https://codeberg.org/polyphony/sonata) is currently limited to the
+well-known + `idcert/server` wire formats (sonata mounts those; its
+`idcert/actor`, keytrial and session-auth routes are not implemented as of
+2026-12) — see README "Conformance". [josata](https://codeberg.org/mewi/josata)
+serves none of the core routes yet (its own endpoints doc lists them all as
+"wontfix"), so it cannot act as an s2s peer.
