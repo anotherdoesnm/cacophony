@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-import { existsSync, readFileSync, writeFileSync, renameSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, renameSync, chmodSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { CacophonyConfig } from "../config.js";
@@ -55,8 +55,10 @@ export class SensitiveNonceStore {
 
   private persist(): void {
     const tmp = `${this.path}.tmp`;
-    writeFileSync(tmp, JSON.stringify(Array.from(this.nonces.values())));
+    writeFileSync(tmp, JSON.stringify(Array.from(this.nonces.values())), { mode: 0o600 });
     renameSync(tmp, this.path);
+    // Nonces are proof-of-work records for sensitive actions: private.
+    chmodSync(this.path, 0o600);
   }
 
   /** Issue a fresh challenge nonce bound to (fid, hsat). */

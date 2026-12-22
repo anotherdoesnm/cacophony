@@ -1,6 +1,6 @@
 {
   "name": "cacophony",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "An independent polyproto-core home server with built-in OIDC (WACF) and RawR (content-addressed resources with ACLs)",
   "type": "module",
   "license": "MPL-2.0",
@@ -10,7 +10,7 @@
   "scripts": {
     "dev": "tsx src/index.ts",
     "build": "tsc",
-    "start": "node dist/index.js",
+    "start": "node dist/src/index.js",
     "smoke": "tsx scripts/smoke.ts",
     "typecheck": "tsc --noEmit"
   },

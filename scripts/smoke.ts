@@ -25,12 +25,13 @@
 import "reflect-metadata";
 import { spawn } from "node:child_process";
 import { createServer } from "node:net";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, statSync, existsSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, statSync, existsSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as x509 from "@peculiar/x509";
 import { X509Certificate, createPublicKey, createHash, randomBytes, verify as verifySignature } from "node:crypto";
 import { hashPassword } from "../src/auth/accounts.js";
+import { WebSessionStore } from "../src/auth/websessions.js";
 
 const OID_UID = "0.9.2342.19200300.100.1.1";
 const OID_CN = "2.5.4.3";
@@ -382,7 +383,7 @@ async function postToken(
 async function main(): Promise<void> {
   const dataDir = mkdtempSync(join(tmpdir(), "cacophony-smoke-"));
   const dataDir2 = mkdtempSync(join(tmpdir(), "cacophony-smoke2-"));
-  console.log(`\ncacophony smoke test v0.3.0 (data: ${dataDir}, dev instance: ${dataDir2})\n`);
+  console.log(`\ncacophony smoke test v0.3.1 (data: ${dataDir}, dev instance: ${dataDir2})\n`);
 
   // Pre-seed accounts (users.json is the account store; login is scrypt-verified).
   const now = Math.floor(Date.now() / 1000);
@@ -655,13 +656,16 @@ async function main(): Promise<void> {
     const rateCsrf = hiddenValue(rateHtml, "csrf");
     let lastRateStatus = 0;
     for (let i = 0; i <= SMOKE_RATE_LIMIT; i++) {
+      // v0.3.1: every 401 page re-issues the csrf pair (cookie + form), so
+      // each retry must use the jar's CURRENT cookie value, not the first one.
+      const csrfNow = rateJar.get("cacophony_csrf") ?? rateCsrf;
       const res = await jarFetch(rateJar, `${base}/login`, {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({
           username: "ratebait",
           password: "wrong",
-          csrf: rateCsrf,
+          csrf: csrfNow,
           next: "/authorize",
         }).toString(),
       });
@@ -671,6 +675,104 @@ async function main(): Promise<void> {
       `login rate limit: 429 with Retry-After after ${SMOKE_RATE_LIMIT} failures`,
       lastRateStatus === 429,
       `status=${lastRateStatus}`,
+    );
+
+    // --- v0.3.1 regression: error pages must re-set the pre-session csrf cookie ------
+    const csrfRetryJar = new CookieJar();
+    const csrfPage = await jarFetch(csrfRetryJar, `${base}/login`);
+    const csrfBefore = hiddenValue(await csrfPage.text(), "csrf");
+    const badLogin = await jarFetch(csrfRetryJar, `${base}/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ username: HELENA.username, password: "wrong", csrf: csrfBefore, next: "/authorize" }).toString(),
+    });
+    const csrfAfter = hiddenValue(await badLogin.text(), "csrf");
+    check(
+      "401 login page re-sets the pre-session csrf cookie to match its form (v0.3.1)",
+      badLogin.status === 401 &&
+        csrfAfter.length > 0 &&
+        csrfRetryJar.get("cacophony_csrf") === csrfAfter &&
+        csrfAfter !== csrfBefore,
+      `cookie=${csrfRetryJar.get("cacophony_csrf")} form=${csrfAfter}`,
+    );
+    const retryLogin = await jarFetch(csrfRetryJar, `${base}/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ username: HELENA.username, password: HELENA.password, csrf: csrfAfter, next: "/authorize" }).toString(),
+    });
+    check("retry after a wrong password using the fresh csrf -> 302", retryLogin.status === 302, `status=${retryLogin.status}`);
+
+    // --- v0.3.1 regression: logging in as another user replaces the browser session --
+    const switchJar = new CookieJar();
+    const switchMalteFlow = await runFlow(base, { jar: switchJar, username: MALTE.username, password: MALTE.password, state: "switch-malte" });
+    const malteSid = switchJar.get("cacophony_web") ?? "";
+    const malteHsat = switchMalteFlow.tokenJson["hsat"] as string;
+    const switchPage = await jarFetch(switchJar, `${base}/login`);
+    const switchCsrf = hiddenValue(await switchPage.text(), "csrf");
+    const switchLogin = await jarFetch(switchJar, `${base}/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ username: HELENA.username, password: HELENA.password, csrf: switchCsrf, next: "/authorize" }).toString(),
+    });
+    const helenaSid = switchJar.get("cacophony_web") ?? "";
+    check(
+      "login as another user over a live session -> 302 with a NEW sid",
+      switchLogin.status === 302 && malteSid.length > 0 && helenaSid.length > 0 && malteSid !== helenaSid,
+      `old=${malteSid.slice(0, 6)} new=${helenaSid.slice(0, 6)}`,
+    );
+    const ghostParams = new URLSearchParams({
+      response_type: "code",
+      client_id: CLIENT_ID,
+      redirect_uri: REDIRECT_URI,
+      scope: "openid",
+      code_challenge: pkcePair().challenge,
+      code_challenge_method: "S256",
+    });
+    const ghostAuthorize = await fetch(`${base}/authorize?${ghostParams.toString()}`, {
+      headers: { Cookie: `cacophony_web=${malteSid}` },
+      redirect: "manual",
+    });
+    check(
+      "the replaced (previous user's) sid no longer authenticates",
+      ghostAuthorize.status === 302 && (ghostAuthorize.headers.get("location") ?? "").startsWith("/login?next="),
+      ghostAuthorize.headers.get("location") ?? "",
+    );
+    const switchConsentParams = new URLSearchParams({
+      response_type: "code",
+      client_id: CLIENT_ID,
+      redirect_uri: REDIRECT_URI,
+      scope: "openid profile",
+      code_challenge: pkcePair().challenge,
+      code_challenge_method: "S256",
+      prompt: "consent",
+    });
+    const switchConsent = await jarFetch(switchJar, `${base}/authorize?${switchConsentParams.toString()}`);
+    const switchConsentHtml = await switchConsent.text();
+    check(
+      "authorize after the switch shows the NEW account (helena), not the old one (malte)",
+      switchConsent.status === 200 &&
+        switchConsentHtml.includes("helena@cacophony.test") &&
+        !switchConsentHtml.includes("malte@cacophony.test"),
+    );
+
+    // --- v0.3.1 regression: invalid base64 in a CSR PEM -> 400, allowance intact ---
+    const badBase64Pem = "-----BEGIN CERTIFICATE REQUEST-----\n!!!! not base64 !!!!\n-----END CERTIFICATE REQUEST-----";
+    const badB64 = await fetch(`${core}/idcert`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${malteHsat}`, "Content-Type": "text/plain" },
+      body: badBase64Pem,
+    });
+    check("ID-CSR with invalid base64 -> 400 (not 500)", badB64.status === 400, `status=${badB64.status}`);
+    const malteCsr = await generateCsr("malte@cacophony.test", "sess-malte-1");
+    const malteIssue = await fetch(`${core}/idcert`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${malteHsat}`, "Content-Type": "text/plain" },
+      body: malteCsr.csrPem,
+    });
+    check(
+      "rejected (invalid base64) CSR did not consume the initial allowance (valid CSR -> 201)",
+      malteIssue.status === 201,
+      `status=${malteIssue.status}`,
     );
 
     // --- full authorization code flow (M1, witnessed) --------------------------------
@@ -791,6 +893,27 @@ async function main(): Promise<void> {
     const remembered = await runFlow(base, { jar });
     check("consent remembered: second authorize skips the consent page", remembered.sawConsent === false && remembered.reLogin === false);
 
+    // --- v0.3.1 regression: prompt=none + stale max_age -> login_required redirect --
+    const staleNoneParams = new URLSearchParams({
+      response_type: "code",
+      client_id: CLIENT_ID,
+      redirect_uri: REDIRECT_URI,
+      scope: "openid",
+      code_challenge: pkcePair().challenge,
+      code_challenge_method: "S256",
+      prompt: "none",
+      max_age: "0",
+    });
+    const staleNone = await jarFetch(jar, `${base}/authorize?${staleNoneParams.toString()}`);
+    const staleNoneLoc = staleNone.headers.get("location") ?? "";
+    check(
+      "prompt=none with stale auth (max_age=0) -> redirect error login_required, never /login",
+      staleNone.status === 302 &&
+        staleNoneLoc.startsWith(REDIRECT_URI) &&
+        new URL(staleNoneLoc).searchParams.get("error") === "login_required",
+      staleNoneLoc,
+    );
+
     // --- initial ID-Cert issuance (spec §6.7) ---------------------------------------
     const { csrPem, keys } = await generateCsr("helena@cacophony.test", "sess-helena-1");
     const issueResp = await fetch(`${core}/idcert`, {
@@ -884,6 +1007,20 @@ async function main(): Promise<void> {
       body: csrPem,
     });
     check("sensitive-action proof: malformed solution -> 403 (spec §6.6.3)", sensitiveRetry.status === 403);
+
+    // v0.3.1 regression: a JSON-null JWT header used to crash the verifier with a
+    // TypeError outside the try/catch (500); it must be a clean 403.
+    const nullHeaderJwt = "bnVsbA.e30.AAAAAA"; // header: JSON null; claims: {}
+    const nullHeader = await fetch(`${core}/idcert`, {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "text/plain", "X-P2-Sensitive-Solution": nullHeaderJwt },
+      body: csrPem,
+    });
+    check(
+      "sensitive-action proof with a JSON-null JWT header -> 403 (not 500)",
+      nullHeader.status === 403,
+      `status=${nullHeader.status}`,
+    );
 
     // beta.16 prose route spelling for initial issuance
     const generateAlias = await fetch(`${core}/idcert/generate`, {
@@ -1415,6 +1552,33 @@ async function main(): Promise<void> {
       "consumed sensitive nonces are stored server-side forever (spec §6.6.1)",
       nonceFile.some((entry) => entry.nonce === nonceA && entry.consumedAt !== null),
       `entries=${nonceFile.length}`,
+    );
+
+    // --- v0.3.1: on-disk file modes (HSATs/nonces/blobs in the clear) -----------------------------
+    const sessionsMode = statSync(join(dataDir, "sessions.json")).mode & 0o777;
+    check("sessions.json persisted with 0600 (HSATs in the clear)", sessionsMode === 0o600, String(sessionsMode.toString(8)));
+    const noncesMode = statSync(join(dataDir, "sensitive_nonces.json")).mode & 0o777;
+    check("sensitive_nonces.json persisted with 0600", noncesMode === 0o600, String(noncesMode.toString(8)));
+    const dataMode = statSync(dataDir).mode & 0o777;
+    check("data dir is 0700", dataMode === 0o700, String(dataMode.toString(8)));
+    const resourcesMode = statSync(join(dataDir, "resources.json")).mode & 0o777;
+    check("resources.json persisted with 0600", resourcesMode === 0o600, String(resourcesMode.toString(8)));
+    const blobsMode = statSync(join(dataDir, "blobs")).mode & 0o777;
+    check("blobs dir is 0700", blobsMode === 0o700, String(blobsMode.toString(8)));
+    const helloBlobPath = join(dataDir, "blobs", createHash("sha256").update("hello cacophony").digest("hex"));
+    const blobMode = existsSync(helloBlobPath) ? statSync(helloBlobPath).mode & 0o777 : 0o644;
+    check("blob files persisted with 0600", blobMode === 0o600, String(blobMode.toString(8)));
+
+    // --- v0.3.1: WebSessionStore.verifyCsrf fails closed (unit) ----------------------------------
+    const unitWsDir = join(dataDir, "unit-ws");
+    mkdirSync(unitWsDir, { recursive: true });
+    const wsUnit = new WebSessionStore(unitWsDir, 60);
+    const wsCreated = wsUnit.create("u-smoke-unit", "unit@cacophony.test");
+    check(
+      "WebSessionStore.verifyCsrf: empty token -> false, unknown sid -> false, valid token -> true",
+      !wsUnit.verifyCsrf(wsCreated.sid, "") &&
+        !wsUnit.verifyCsrf("no-such-sid", "") &&
+        wsUnit.verifyCsrf(wsCreated.sid, wsUnit.csrfToken(wsCreated.sid)),
     );
 
     console.log(`\nresult: ${passed} passed, ${failed} failed\n`);

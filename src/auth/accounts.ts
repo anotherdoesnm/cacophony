@@ -111,7 +111,7 @@ export class UserStore {
 
   private persist(): void {
     const tmp = `${this.path}.tmp`;
-    writeFileSync(tmp, JSON.stringify({ version: 1, users: this.users }, null, 2));
+    writeFileSync(tmp, JSON.stringify({ version: 1, users: this.users }, null, 2), { mode: 0o600 });
     renameSync(tmp, this.path);
     // Password hashes live here: keep it private to the service user.
     chmodSync(this.path, 0o600);

@@ -206,6 +206,22 @@ export function oidcProvider(deps: OidcDependencies): Hono {
 
   const currentWebSession = (c: Context) => webSessions.get(parseCookies(c.req.header("Cookie"))[SESSION_COOKIE]);
 
+  /** Render the login form with a FRESH pre-session CSRF token, setting the
+   * matching cookie on the same response — every render must be paired with
+   * its cookie, or the next POST compares against a stale cookie value and
+   * fails with a bogus "session expired" (v0.3.0 regression). */
+  const renderLoginForm = (
+    c: Context,
+    nextParam: string,
+    error: string,
+    username: string,
+    status: 200 | 400 | 401 | 403 | 429,
+  ) => {
+    const csrf = preSessionCsrfCookie();
+    setCookie(c, PRELOGIN_CSRF_COOKIE, csrf, { secure: useSecureCookies() });
+    return c.html(loginForm(nextParam, error, username, csrf), status);
+  };
+
   // --- provider metadata ------------------------------------------------------
 
   route.get("/.well-known/openid-configuration", (c) => {
@@ -247,10 +263,8 @@ export function oidcProvider(deps: OidcDependencies): Hono {
   route.get("/login", (c) => {
     // Fresh double-submit token for this login form; the cookie is set in the
     // same response the form is rendered in, so POST /login can compare them.
-    const csrf = preSessionCsrfCookie();
-    setCookie(c, PRELOGIN_CSRF_COOKIE, csrf, { secure: useSecureCookies() });
     const nextParam = safeNext(c.req.query("next"));
-    return c.html(loginForm(nextParam, "", "", csrf));
+    return renderLoginForm(c, nextParam, "", "", 200);
   });
 
   route.post("/login", async (c) => {
@@ -262,7 +276,7 @@ export function oidcProvider(deps: OidcDependencies): Hono {
     const ip = clientIp(c);
 
     if (!cookies[PRELOGIN_CSRF_COOKIE] || !verifyPreSessionCsrf(cookies[PRELOGIN_CSRF_COOKIE], form["csrf"])) {
-      return c.html(loginForm(nextParam, "Session expired — please try signing in again.", username, preSessionCsrfCookie()), 403);
+      return renderLoginForm(c, nextParam, "Session expired — please try signing in again.", username, 403);
     }
 
     const retryAfterMs = limiter.retryAfterMs(ip, username);
@@ -278,25 +292,31 @@ export function oidcProvider(deps: OidcDependencies): Hono {
     }
 
     if (!username || !password) {
-      return c.html(loginForm(nextParam, "Enter username and password.", username, preSessionCsrfCookie()), 400);
+      return renderLoginForm(c, nextParam, "Enter username and password.", username, 400);
     }
 
     const user = await users.login(username, password);
     if (!user) {
       limiter.recordFailure(ip, username);
       events.publish({ kind: "auth.login.failed", fid: `${username.toLowerCase()}@${config.server.domain}` });
-      return c.html(loginForm(nextParam, "Invalid username or password.", username, preSessionCsrfCookie()), 401);
+      return renderLoginForm(c, nextParam, "Invalid username or password.", username, 401);
     }
 
     limiter.reset(ip, username);
     const fid = users.fid(user, config.server.domain);
 
-    // Fresh login: refresh the existing sid when one exists (prompt=login
-    // re-authentication must refresh auth_time), else establish a new session.
+    // Fresh login: reuse the browser session only when it belongs to the SAME
+    // account (prompt=login re-authentication refreshes auth_time). A session
+    // for a DIFFERENT account must never survive a login for this one — the
+    // old session is destroyed and a new sid is issued with a fresh cookie.
     const existingSid = cookies[SESSION_COOKIE];
-    if (existingSid && webSessions.get(existingSid)) {
-      webSessions.touchAuthTime(existingSid);
+    const existingSession = existingSid !== undefined ? webSessions.get(existingSid) : null;
+    if (existingSession !== null && existingSession.userId === user.id) {
+      webSessions.touchAuthTime(existingSid!);
     } else {
+      if (existingSid !== undefined) {
+        webSessions.destroy(existingSid);
+      }
       const created = webSessions.create(user.id, fid);
       setCookie(c, SESSION_COOKIE, created.sid, {
         maxAge: config.auth.web_session_ttl_s,
@@ -324,10 +344,15 @@ export function oidcProvider(deps: OidcDependencies): Hono {
     const params = validated.params;
     const webSession = currentWebSession(c);
 
-    // prompt=none: no interaction allowed (OIDC Core §3.1.2.1).
+    // prompt=none: no interaction allowed (OIDC Core §3.1.2.1) — including
+    // refreshing an authentication that max_age considers too old: the error
+    // must be reported back to the redirect_uri, never a /login redirect.
     if (params.prompt === "none") {
       if (!webSession) {
         return c.redirect(errorRedirect(params.redirectUri, "login_required", "no browser session", params.state));
+      }
+      if (params.maxAge !== undefined && nowSec() - webSession.authTime > params.maxAge) {
+        return c.redirect(errorRedirect(params.redirectUri, "login_required", "authentication is older than max_age", params.state));
       }
       const user = users.findById(webSession.userId);
       if (!user || !users.hasGrant(user, params.clientId, params.scopes)) {

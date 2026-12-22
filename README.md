@@ -15,9 +15,9 @@ roadmap; josata targets the same spec).
 The name: polyphony is many voices agreeing; cacophony is your own noise in
 the mix. Your home, your rules, your noise.
 
-> **Status: v0.3.0, milestone M1 done.** Multi-account capable but still
-> single-tenant oriented, not audited, spec is a beta and will change. Do not
-> feed it your production identity yet.
+> **Status: v0.3.1, milestone M1 done (+ M1 bugfix round).** Multi-account
+> capable but still single-tenant oriented, not audited, spec is a beta and
+> will change. Do not feed it your production identity yet.
 
 ## What works (and what does not)
 
@@ -33,8 +33,8 @@ still beta.13-era). The full requirement-by-requirement audit lives in
 | Discovery | `GET /.p2/core/v1/capabilities` (core entry, semver version) | ✓ |
 | Discovery | `GET /.p2/core/v1/contact` | ✓ |
 | **M1: IdP** | `GET /.well-known/openid-configuration` + `GET /.well-known/jwks.json` (Ed25519, OKP, kid) | ✓ |
-| **M1: IdP** | `GET /authorize` — Authorization Code + PKCE **S256 only** (plain rejected), public clients, `prompt`/`max_age` honored | ✓ |
-| **M1: IdP** | Login/consent HTML with server-side sessions, scrypt passwords, CSRF (double-submit + session-bound), login rate limiting | ✓ |
+| **M1: IdP** | `GET /authorize` — Authorization Code + PKCE **S256 only** (plain rejected), public clients, `prompt`/`max_age` honored (incl. `prompt=none` + stale `max_age` → `login_required` redirect error) | ✓ |
+| **M1: IdP** | Login/consent HTML with server-side sessions, scrypt passwords, CSRF (double-submit + session-bound, rotated on every form render), login rate limiting | ✓ |
 | **M1: WACF** | `POST /token` — one-time code exchange; **HSAT minted only after a successful witnessed exchange** (§6.1/§6.7); `id_token` (EdDSA), `access_token`, plus `hsat` + pending `session` | ✓ |
 | **M1: WACF** | `GET/POST /userinfo` (OP token or HSAT), `GET/POST /logout` | ✓ |
 | **M1** | Accounts in `data/users.json` (scrypt-hashed, 0600), bootstrap admin, consent memory per client | ✓ |
@@ -92,7 +92,7 @@ browser app (public client, PKCE S256)
 npm install
 cp cacophony.example.toml cacophony.toml   # edit domain/public_base_url/credentials
 npm run dev                                # serves http://127.0.0.1:8477
-npm run smoke                              # 87-check end-to-end beta.16 conformance test
+npm run smoke                              # 103-check end-to-end beta.16 conformance test
 ```
 
 Bootstrap the first account on an empty data dir:
@@ -154,15 +154,15 @@ Behind a TLS-terminating reverse proxy, set `secure_cookies = true` (or serve
 ## Storage layout
 
 ```
-data/
+data/                # 0700
 ├── identity.json          # server CA key (JWK) + server ID-Cert (0600)
 ├── oidc_key.json          # Ed25519 OP signing key for ID tokens (0600)
 ├── users.json             # accounts: scrypt password hashes + consent grants (0600)
 ├── web_sessions.json      # browser login sessions (0600)
-├── sensitive_nonces.json  # sensitive-action challenge nonces, kept forever (§6.6.1)
-├── sessions.json          # HSAT session records
-├── resources.json         # RID -> {sha256, size, owner, ACL}
-└── blobs/<sha256>         # content-addressed blobs, deduplicated
+├── sensitive_nonces.json  # sensitive-action challenge nonces, kept forever (§6.6.1, 0600)
+├── sessions.json          # HSAT session records (0600)
+├── resources.json         # RID -> {sha256, size, owner, ACL} (0600)
+└── blobs/<sha256>         # content-addressed blobs, deduplicated (0600, dir 0700)
 ```
 
 SQLite is the planned replacement for the JSON metadata files (M2); blob
@@ -187,7 +187,20 @@ other.
 - **Profiles**: §3.4 profile IDs have no routes in any implementation yet —
   tracked as an open question, not scheduled.
 
-## Design notes / known limitations (v0.3.0)
+## Design notes / known limitations (v0.3.1)
+
+- **v0.3.1 bugfix round** (found in external review, all regression-tested):
+  login-error pages now ship a matching fresh CSRF cookie (retry after a
+  wrong password works); logging in as a different account over a live
+  browser session destroys the old session instead of keeping "signed in
+  as alice"; `sessions.json` / `sensitive_nonces.json` / `resources.json` /
+  blob files are persisted 0600 (tmp files too) and the data dir 0700; a
+  JSON-null JWT header in a sensitive-action proof is a 403 (was a 500);
+  invalid base64 in a CSR PEM is a 400 and never consumes the initial
+  ID-Cert allowance; `WebSessionStore.verifyCsrf` fails closed on missing
+  sessions / empty tokens; `prompt=none` with a stale `max_age` returns the
+  OIDC `login_required` redirect error (was a `/login` redirect);
+  `npm start` pointed at the wrong build output.
 
 - **Embedded IdP, not the multi-party deployment of §6.1.** The spec models
   the home server as a confidential OIDC client toward a *separate* IdP;

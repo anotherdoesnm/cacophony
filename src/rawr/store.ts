@@ -10,6 +10,7 @@ import {
   writeFileSync,
   renameSync,
   unlinkSync,
+  chmodSync,
 } from "node:fs";
 import { join } from "node:path";
 import type { ResourceAccessProperties, ResourceInformation } from "../types.js";
@@ -59,7 +60,8 @@ export class RawrStore {
   ) {
     this.blobsDir = join(dataDir, "blobs");
     this.metaPath = join(dataDir, "resources.json");
-    mkdirSync(this.blobsDir, { recursive: true });
+    mkdirSync(this.blobsDir, { recursive: true, mode: 0o700 });
+    chmodSync(this.blobsDir, 0o700);
     if (existsSync(this.metaPath)) {
       try {
         const parsed = JSON.parse(readFileSync(this.metaPath, "utf-8")) as ResourceMeta[];
@@ -72,8 +74,9 @@ export class RawrStore {
 
   private persist(): void {
     const tmp = `${this.metaPath}.tmp`;
-    writeFileSync(tmp, JSON.stringify(Array.from(this.resources.values())));
+    writeFileSync(tmp, JSON.stringify(Array.from(this.resources.values())), { mode: 0o600 });
     renameSync(tmp, this.path());
+    chmodSync(this.path(), 0o600);
   }
 
   private path(): string {
@@ -142,8 +145,9 @@ export class RawrStore {
     const blobPath = join(this.blobsDir, sha256);
     if (!existsSync(blobPath)) {
       const tmp = `${blobPath}.tmp-${process.pid}-${Date.now()}`;
-      writeFileSync(tmp, body);
+      writeFileSync(tmp, body, { mode: 0o600 });
       renameSync(tmp, blobPath);
+      chmodSync(blobPath, 0o600);
     }
 
     const meta: ResourceMeta = {

@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-import { readFileSync, writeFileSync, existsSync, renameSync } from "node:fs";
+import { readFileSync, writeFileSync, existsSync, renameSync, chmodSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import type { SessionRecord } from "../types.js";
@@ -46,8 +46,11 @@ export class SessionStore {
 
   private persist(): void {
     const tmp = `${this.path}.tmp`;
-    writeFileSync(tmp, JSON.stringify(Array.from(this.sessions.values())));
+    // mode 0600 already while the data is in the tmp file: HSATs live in
+    // here in the clear, so not even a brief world-readable window is fine.
+    writeFileSync(tmp, JSON.stringify(Array.from(this.sessions.values())), { mode: 0o600 });
     renameSync(tmp, this.path);
+    chmodSync(this.path, 0o600);
   }
 
   createSession(fid: string, clientHint?: string): { token: string; record: SessionRecord } {

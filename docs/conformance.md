@@ -4,7 +4,7 @@ SPDX-FileCopyrightText: 2026 Cacophony contributors
 SPDX-License-Identifier: MPL-2.0
 -->
 
-# Cacophony v0.3.0 — polyproto-core v1.0-beta.16 conformance audit
+# Cacophony v0.3.1 — polyproto-core v1.0-beta.16 conformance audit
 
 Audited against **beta.16** of the polyproto-core specification
 (polyproto.org, `docs/protocols/core.md` of the
@@ -13,7 +13,10 @@ of 2026-12-22), cross-checked with the polyproto-sdk (codeberg.org/polyphony/
 polyproto-sdk @ main). The newest pre-compiled OpenAPI snapshot in
 [typespec-openapi](https://codeberg.org/polyphony/typespec-openapi) is still
 **beta.13-era** — it lags the prose by three betas, so the prose is the
-primary source here, as always.
+primary source here, as always. v0.3.1 is a bugfix round over the v0.3.0
+audit (login CSRF rotation, session replacement on account switch, file
+modes, JWT/CSR input hardening, `prompt=none`+`max_age`); every fix is
+covered by a regression check in the smoke suite.
 
 Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 **prose > SDK > stale OpenAPI** and note the discrepancy below.
@@ -61,7 +64,7 @@ Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 
 | Requirement | Status | Notes |
 | --- | --- | --- |
-| §6.1 sentient actors authenticate via OIDC Authorization Code Flow + PKCE | **yes** | `/authorize`, `/login`, `/authorize/consent`, `/token`. Public clients only (`token_endpoint_auth_methods_supported: ["none"]`); PKCE **S256 only** — plain rejected (§6.7's explicit rule). |
+| §6.1 sentient actors authenticate via OIDC Authorization Code Flow + PKCE | **yes** | `/authorize`, `/login`, `/authorize/consent`, `/token`. Public clients only (`token_endpoint_auth_methods_supported: ["none"]`); PKCE **S256 only** — plain rejected (§6.7's explicit rule). `prompt=none` + stale `max_age` → `login_required` redirect error (OIDC Core §3.1.2.1; regression-tested). |
 | §6.1 the WACF: authorization code exchanges initiated by the home server; client software receives an HSAT, not OIDC tokens | **yes*** | *Documented deviation: the IdP is embedded in cacophony (one process), so the "witnessing" happens at cacophony's own token endpoint — the HSAT is minted only inside `POST /token` after a successful PKCE code exchange, and the pending session record (§6.4.1) is committed before the response. Upstream external-IdP mode (home server as confidential OIDC client toward a third-party OP) is M2. The one spec-permitted place where client software handles an ID token directly — the sensitive-action proof (§6.1 tip) — works exactly as written. |
 | §6.2 SCIM provisioning; §6.2.1 externalId = `percent(iss)|percent(sub)` | **partial** | No SCIM endpoints yet (M2); accounts live in `data/users.json` (scrypt, 0600, bootstrap admin). The internal immutable account id exists precisely to become the SCIM/`sub` anchor. **Requirement status:** the beta.16 prose still mandates SCIM 2.0 in the service-provider role for home servers (checked 2026-12-22), but demoting it to optional is proposed in [polyproto-dot-org#235](https://codeberg.org/polyphony/polyproto-dot-org/issues/235) (ava, 2026-09-24: "keep SCIM defined for entities that want it, but not make it a MUST criteria"; PURR/Stage A, open — unmerged). Cacophony's embedded-IdP provisioning follows that direction; the deviation from today's prose MUST stays flagged here until the spec moves. |
 | §6.3 OIDC scopes `p2:core:fid:manage[:persist]` | **no** [M2] | No FID self-service yet; localpart changes arrive with SCIM. |
@@ -70,7 +73,7 @@ Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 | §6.5 account creation via OIDC+SCIM | **partial** | Embedded-IdP path: bootstrap admin / pre-seeded users; no self-service registration (SCIM, M2). |
 | §6.6 sensitive actions: 401 `{type: "sensitive_action_required", nonce, max_auth_age: 120}`; nonce 32–64 printable-no-space, unique forever, stored server-side | **yes** | `data/sensitive_nonces.json` keeps every nonce (consumed or not) forever, per §6.6.1; uniqueness checked at issuance. |
 | §6.6.2 client behavior: re-auth with `prompt=login`, `max_age=0`, `nonce`, `scope=openid` | **yes** | All four parameters supported and exercised in the smoke test (prompt=login forces re-authentication and refreshes `auth_time`; max_age honored). |
-| §6.6.3 validation: signature under JWKS, iss, aud (exactly the client id, additional audiences rejected), sub == session subject, nonce single-use + unexpired + matching, auth_time present and `now − auth_time ≤ max_auth_age`, exp | **yes** | Implemented in full; any failure → 403; the nonce is consumed before performing the action; failed proofs do **not** burn the nonce. **Deviation:** aud is the *public client's* client_id (the home server and OP are the same process in the embedded deployment — there is no separate "home server's OIDC client ID" toward itself). |
+| §6.6.3 validation: signature under JWKS, iss, aud (exactly the client id, additional audiences rejected), sub == session subject, nonce single-use + unexpired + matching, auth_time present and `now − auth_time ≤ max_auth_age`, exp | **yes** | Implemented in full; any failure → 403 (a JSON-null JWT header is a malformed proof → 403, regression-tested); the nonce is consumed before performing the action; failed proofs do **not** burn the nonce. **Deviation:** aud is the *public client's* client_id (the home server and OP are the same process in the embedded deployment — there is no separate "home server's OIDC client ID" toward itself). |
 | §6.7 witnessed login: HSAT after exchange; one initial ID-Cert per HSAT; additional issuance = sensitive action; same-key renewal not sensitive | **yes** | Renewal per §9.1. |
 | §6.8 foreign server authentication (GET /session/auth → challenge; POST completion → FSAT) | **partial** | GET implemented exactly; POST rejects local FIDs (400) and defers foreign verification (501) until outbound s2s (M2). |
 | §6.9 automated actor authentication (bots) | **no** [M3] | |
@@ -108,7 +111,7 @@ Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 | `GET /.well-known/openid-configuration` | issuer, authorization/token/userinfo endpoints, jwks_uri, response_types `["code"]`, grants `["authorization_code"]`, EdDSA ID tokens, `["none"]` client auth, `["S256"]` PKCE, scopes openid+profile, claims list. |
 | `GET /.well-known/jwks.json` | Single OKP/Ed25519 key (kid, use=sig, alg=EdDSA). |
 | `GET /authorize` | OAuth 2.0 Security BCP validation order: client_id/redirect_uri checked against allowlists first (errors for those are 400 pages, never redirects); then response_type/scope/PKCE errors go back via the validated redirect_uri. `prompt=none` → login_required/consent_required. |
-| `GET/POST /login` | scrypt account verification (timing-equalized), CSRF (double-submit cookie + field), per-IP+username sliding-window rate limit with `Retry-After`, server-side session cookie (HttpOnly, SameSite=Lax, Secure auto-derived from the issuer scheme). |
+| `GET/POST /login` | scrypt account verification (timing-equalized), CSRF (double-submit cookie + field, **re-issued together on every form render — error pages included**), per-IP+username sliding-window rate limit with `Retry-After`, server-side session cookie (HttpOnly, SameSite=Lax, Secure auto-derived from the issuer scheme). Logging in as a different account over a live session destroys the old session and issues a new sid. |
 | `POST /authorize/consent` | Session-bound CSRF; grants remembered per (user, client, scopes); prompt=consent re-shows. |
 | `POST /token` | One-time codes (TTL, single-use, burned on failed PKCE), PKCE S256 verification, standard OAuth error JSON + `Cache-Control: no-store`; success returns `access_token`, `id_token` (EdDSA JWT: iss/sub/aud/exp/iat/auth_time/nonce/preferred_username/fid) **plus `hsat` + pending `session`** — the polyproto extension carrying the witnessed session. |
 | `GET/POST /userinfo` | OP access token or HSAT (the home server is the OP); standard claims. |
@@ -156,5 +159,5 @@ Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 profile routes — milestones M2/M3; see README for the plan.
 
 stimmgabel (the ecosystem conformance test suite) is not published yet —
-`npm run smoke` (87 checks) remains the executable conformance control, plus
+`npm run smoke` (103 checks) remains the executable conformance control, plus
 `scripts/openssl_check.ts` for DER-level inspection of issued certificates.

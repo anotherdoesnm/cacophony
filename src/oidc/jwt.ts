@@ -43,25 +43,33 @@ export interface ParsedJwt {
   signingInput: string;
 }
 
+/** Plain (non-null, non-array) JSON object check — `typeof null === "object"`, so
+ * a JSON-null header or claims payload must NOT slip through (v0.3.1: a null
+ * header caused a TypeError outside the try/catch and a 500 instead of 403). */
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 /** Parse (not verify) a JWT; returns null when the shape is wrong. */
 export function parseJwt(token: string): ParsedJwt | null {
   const parts = token.split(".");
   if (parts.length !== 3) return null;
   try {
-    const header = JSON.parse(Buffer.from(parts[0]!, "base64url").toString("utf8")) as ParsedJwt["header"];
-    const claims = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")) as Record<string, unknown>;
-    if (typeof header !== "object" || typeof claims !== "object") return null;
+    const header = JSON.parse(Buffer.from(parts[0]!, "base64url").toString("utf8"));
+    const claims = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8"));
+    if (!isPlainObject(header) || !isPlainObject(claims)) return null;
     return { header, claims, signature: new Uint8Array(Buffer.from(parts[2]!, "base64url")), signingInput: `${parts[0]}.${parts[1]}` };
   } catch {
     return null;
   }
 }
 
-/** Verify an EdDSA JWT signature against the provider key. */
+/** Verify an EdDSA JWT signature against the provider key. Never throws —
+ * any malformed input verifies as false (proof failures are 403s, not 500s). */
 export async function verifyJwtSignature(key: OidcSigningKey, parsed: ParsedJwt): Promise<boolean> {
-  if (parsed.header.alg !== "EdDSA") return false;
   try {
-    return crypto.subtle.verify("Ed25519", key.publicKey, parsed.signature as unknown as ArrayBuffer, new TextEncoder().encode(parsed.signingInput));
+    if (parsed.header.alg !== "EdDSA") return false;
+    return await crypto.subtle.verify("Ed25519", key.publicKey, parsed.signature as unknown as ArrayBuffer, new TextEncoder().encode(parsed.signingInput));
   } catch {
     return false;
   }

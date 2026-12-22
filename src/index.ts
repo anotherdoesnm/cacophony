@@ -20,10 +20,15 @@ import { ensureOidcKey } from "./oidc/keys.js";
 import { oidcProvider } from "./oidc/provider.js";
 import { SensitiveNonceStore, makeSensitiveValidator } from "./oidc/sensitive.js";
 import { resolve } from "node:path";
+import { mkdirSync, chmodSync } from "node:fs";
 
 async function main(): Promise<void> {
   const config = loadConfig();
   const dataDir = resolve(config.server.data_dir);
+  // The data dir holds private key material, HSATs and password hashes:
+  // 0700, created with it and healed for pre-0.3.1 installs.
+  mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  chmodSync(dataDir, 0o700);
   const events = new EventBus();
 
   const identity = await ensureServerIdentity(dataDir, config.server.domain);
@@ -64,7 +69,7 @@ async function main(): Promise<void> {
   app.get("/", (c) =>
     c.json({
       name: "cacophony",
-      version: "0.3.0",
+      version: "0.3.1",
       well_known: "/.well-known/polyproto-core",
       core_api: `${config.server.public_base_url}/.p2/core/`,
       oidc_discovery: "/.well-known/openid-configuration",

@@ -68,7 +68,14 @@ function pemToDer(pem: string): Uint8Array {
     .replace(/-----BEGIN CERTIFICATE REQUEST-----/, "")
     .replace(/-----END CERTIFICATE REQUEST-----/, "")
     .replace(/\s+/g, "");
-  const binary = atob(body);
+  let binary: string;
+  try {
+    binary = atob(body);
+  } catch {
+    // Invalid base64 in the PEM body must be a client error (400), never a
+    // 500 — and a rejected ID-CSR must not consume the allowance (§6.4.1).
+    throw new CsrError("CSR PEM body is not valid base64");
+  }
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
   return bytes;

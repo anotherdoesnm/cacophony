@@ -48,7 +48,7 @@ export class WebSessionStore {
 
   private persist(): void {
     const tmp = `${this.path}.tmp`;
-    writeFileSync(tmp, JSON.stringify(Array.from(this.sessions.values())));
+    writeFileSync(tmp, JSON.stringify(Array.from(this.sessions.values())), { mode: 0o600 });
     renameSync(tmp, this.path);
     // Session ids live here: keep it private to the service user.
     chmodSync(this.path, 0o600);
@@ -115,8 +115,14 @@ export class WebSessionStore {
   }
 
   verifyCsrf(sid: string, token: string): boolean {
+    // No session (or an expired one) -> no token to compare against: fail
+    // closed. An empty presented token must never match anything either
+    // (v0.3.1: two empty Buffers compared equal and returned true).
+    const session = this.sessions.get(sid);
+    if (!session || session.expiresAt <= Math.floor(Date.now() / 1000)) return false;
+    if (typeof token !== "string" || token.length === 0) return false;
     const expected = Buffer.from(this.csrfToken(sid));
-    const presented = Buffer.from(token ?? "");
+    const presented = Buffer.from(token);
     return expected.length === presented.length && timingSafeEqual(expected, presented);
   }
 }
