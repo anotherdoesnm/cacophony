@@ -16,6 +16,7 @@ import { join } from "node:path";
 import type { ResourceAccessProperties, ResourceInformation } from "../types.js";
 import { parseFid } from "../types.js";
 import type { EventBus } from "../events/bus.js";
+import type { Store } from "../storage/db.js";
 
 interface ResourceMeta {
   rid: string;
@@ -43,52 +44,47 @@ export class RawrError extends Error {
  * RawR store: content-addressed blob storage with client-chosen RIDs,
  * per-resource ACLs and per-actor quotas (polyproto-core §7.3.1).
  *
- * Blob files live under <data>/blobs/<sha256>; metadata under
- * <data>/resources.json. Multiple RIDs referencing identical content share
- * one blob file (content addressing for free). Delete removes the blob when
- * its last RID reference disappears.
+ * Blob files live under <data>/blobs/<sha256>; metadata in table `resources`
+ * in data/cacophony.db (v0.6.0; resources.json is imported on first open).
+ * Multiple RIDs referencing identical content share one blob file (content
+ * addressing for free). Delete removes the blob when its last RID reference
+ * disappears.
  */
 export class RawrStore {
-  private resources = new Map<string, ResourceMeta>();
-  private metaPath: string;
+  private readonly db: Store;
   private blobsDir: string;
 
   constructor(
+    db: Store,
     dataDir: string,
     private config: { quotaBytes: number; maxRidChars: number },
     private events: EventBus,
   ) {
+    this.db = db;
     this.blobsDir = join(dataDir, "blobs");
-    this.metaPath = join(dataDir, "resources.json");
     mkdirSync(this.blobsDir, { recursive: true, mode: 0o700 });
     chmodSync(this.blobsDir, 0o700);
-    if (existsSync(this.metaPath)) {
-      try {
-        const parsed = JSON.parse(readFileSync(this.metaPath, "utf-8")) as ResourceMeta[];
-        for (const meta of parsed) this.resources.set(meta.rid, meta);
-      } catch (error) {
-        console.error("[rawr] could not load resources.json:", error);
-      }
-    }
   }
 
-  private persist(): void {
-    const tmp = `${this.metaPath}.tmp`;
-    writeFileSync(tmp, JSON.stringify(Array.from(this.resources.values())), { mode: 0o600 });
-    renameSync(tmp, this.path());
-    chmodSync(this.path(), 0o600);
-  }
-
-  private path(): string {
-    return this.metaPath;
+  private rowToMeta(row: Record<string, unknown>): ResourceMeta {
+    const meta: ResourceMeta = {
+      rid: String(row["rid"]),
+      sha256: String(row["sha256"]),
+      size: Number(row["size"]),
+      ownerFid: String(row["owner_fid"]),
+      createdAt: Number(row["created_at"]),
+      access: JSON.parse(String(row["access"])) as ResourceAccessProperties,
+    };
+    const contentType = row["content_type"] as string | null;
+    if (contentType !== null) meta.contentType = contentType;
+    return meta;
   }
 
   usedBytes(fid: string): number {
-    let total = 0;
-    for (const meta of this.resources.values()) {
-      if (meta.ownerFid === fid) total += meta.size;
-    }
-    return total;
+    const row = this.db
+      .prepare("SELECT COALESCE(SUM(size), 0) AS total FROM resources WHERE owner_fid = ?")
+      .get(fid) as Record<string, unknown>;
+    return Number(row["total"]);
   }
 
   usage(fid: string): { limit: number; used: number } {
@@ -117,7 +113,10 @@ export class RawrStore {
     contentType?: string,
   ): void {
     this.validateRid(rid);
-    const existing = this.resources.get(rid);
+    const existingRow = this.db.prepare("SELECT * FROM resources WHERE rid = ?").get(rid) as
+      | Record<string, unknown>
+      | undefined;
+    const existing = existingRow !== undefined ? this.rowToMeta(existingRow) : null;
     if (existing) {
       if (existing.ownerFid !== fid) {
         // Ambiguous on purpose: never reveal other actors' resource IDs.
@@ -150,17 +149,20 @@ export class RawrStore {
       chmodSync(blobPath, 0o600);
     }
 
-    const meta: ResourceMeta = {
-      rid,
-      sha256,
-      size: body.length,
-      ownerFid: fid,
-      createdAt: Math.floor(Date.now() / 1000),
-      access,
-      ...(contentType ? { contentType } : {}),
-    };
-    this.resources.set(rid, meta);
-    this.persist();
+    this.db
+      .prepare(
+        `INSERT INTO resources (rid, sha256, size, owner_fid, created_at, access, content_type)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        rid,
+        sha256,
+        body.length,
+        fid,
+        Math.floor(Date.now() / 1000),
+        JSON.stringify(access),
+        contentType ?? null,
+      );
     this.events.publish({ kind: "resource.created", fid, rid, size: body.length });
   }
 
@@ -190,7 +192,10 @@ export class RawrStore {
 
   /** Returns blob bytes, or throws a RawrError with the ambiguous 404. */
   read(rid: string, fid: string | null): { body: Buffer; meta: ResourceMeta } {
-    const meta = this.resources.get(rid);
+    const row = this.db.prepare("SELECT * FROM resources WHERE rid = ?").get(rid) as
+      | Record<string, unknown>
+      | undefined;
+    const meta = row !== undefined ? this.rowToMeta(row) : null;
     // Ambiguous errors on purpose: 404 means "missing OR forbidden" so that
     // private resource existence does not leak (spec §7.3.1).
     if (!meta || !this.isAllowed(meta, fid)) {
@@ -204,7 +209,10 @@ export class RawrStore {
   }
 
   info(rid: string, fid: string | null): ResourceInformation {
-    const meta = this.resources.get(rid);
+    const row = this.db.prepare("SELECT * FROM resources WHERE rid = ?").get(rid) as
+      | Record<string, unknown>
+      | undefined;
+    const meta = row !== undefined ? this.rowToMeta(row) : null;
     if (!meta || !this.isAllowed(meta, fid)) {
       throw new RawrError("RESOURCE_NOT_FOUND_OR_FORBIDDEN", 404);
     }
@@ -216,48 +224,45 @@ export class RawrStore {
     limit: number,
     sort?: "SizeAsc" | "SizeDesc" | "NewestFirst" | "OldestFirst",
   ): ResourceInformation[] {
-    const items: Array<{ info: ResourceInformation; size: number; createdAt: number }> = [];
-    for (const meta of this.resources.values()) {
-      if (meta.ownerFid !== fid) continue;
-      items.push({ info: { resourceId: meta.rid, size: meta.size, access: meta.access }, size: meta.size, createdAt: meta.createdAt });
-    }
-    switch (sort) {
-      case "SizeAsc":
-        items.sort((a, b) => a.size - b.size);
-        break;
-      case "SizeDesc":
-        items.sort((a, b) => b.size - a.size);
-        break;
-      case "NewestFirst":
-        items.sort((a, b) => b.createdAt - a.createdAt);
-        break;
-      case "OldestFirst":
-        items.sort((a, b) => a.createdAt - b.createdAt);
-        break;
-      default:
-        break;
-    }
-    return items.slice(0, Math.max(0, limit)).map((entry) => entry.info);
+    const order =
+      sort === "SizeAsc" ? "size ASC" :
+      sort === "SizeDesc" ? "size DESC" :
+      sort === "NewestFirst" ? "created_at DESC" :
+      sort === "OldestFirst" ? "created_at ASC" :
+      "rid ASC";
+    const rows = this.db
+      .prepare(`SELECT * FROM resources WHERE owner_fid = ? ORDER BY ${order} LIMIT ?`)
+      .all(fid, Math.max(0, limit)) as Array<Record<string, unknown>>;
+    return rows.map((row) => {
+      const meta = this.rowToMeta(row);
+      return { resourceId: meta.rid, size: meta.size, access: meta.access };
+    });
   }
 
   modify(rid: string, fid: string, access: ResourceAccessProperties): void {
-    const meta = this.resources.get(rid);
-    if (!meta || meta.ownerFid !== fid) {
+    const row = this.db.prepare("SELECT * FROM resources WHERE rid = ? AND owner_fid = ?").get(rid, fid) as
+      | Record<string, unknown>
+      | undefined;
+    if (row === undefined) {
       throw new RawrError("RESOURCE_NOT_FOUND_OR_FORBIDDEN", 404);
     }
-    meta.access = access;
-    this.persist();
+    this.db.prepare("UPDATE resources SET access = ? WHERE rid = ?").run(JSON.stringify(access), rid);
     this.events.publish({ kind: "resource.modified", fid, rid });
   }
 
   delete(rid: string, fid: string): void {
-    const meta = this.resources.get(rid);
-    if (!meta || meta.ownerFid !== fid) {
+    const row = this.db.prepare("SELECT * FROM resources WHERE rid = ? AND owner_fid = ?").get(rid, fid) as
+      | Record<string, unknown>
+      | undefined;
+    if (row === undefined) {
       throw new RawrError("RESOURCE_NOT_FOUND_OR_FORBIDDEN", 404);
     }
-    this.resources.delete(rid);
-    this.persist();
-    if (!Array.from(this.resources.values()).some((m) => m.sha256 === meta.sha256)) {
+    const meta = this.rowToMeta(row);
+    this.db.prepare("DELETE FROM resources WHERE rid = ?").run(rid);
+    const remaining = this.db
+      .prepare("SELECT rid FROM resources WHERE sha256 = ? LIMIT 1")
+      .get(meta.sha256);
+    if (remaining === undefined) {
       const blobPath = join(this.blobsDir, meta.sha256);
       if (existsSync(blobPath)) unlinkSync(blobPath);
     }

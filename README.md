@@ -10,18 +10,20 @@ An independent, vibe-coded **polyproto-core home server** in TypeScript — with
 **built-in OIDC provider** running the **Witnessed Authorization Code Flow**
 (M1 done), working **RawR** (content-addressed resources with per-resource
 ACLs), working **outbound s2s federation** (M2 slice: foreign actor
-key-trial authentication over the wire) and the **input-constrained device
-flow** (§6.10, “modeled after RFC 8628”) — none of which existing
-implementations ship yet (sonata has parts on the roadmap; josata targets
-the same spec).
+key-trial authentication over the wire), the **input-constrained device
+flow** (§6.10, “modeled after RFC 8628”), **SQLite metadata storage** and an
+**upstream external IdP mode** (confidential OIDC client toward a third-party
+OP) — none of which existing implementations ship yet (sonata has parts on the
+roadmap; josata targets the same spec).
 
 The name: polyphony is many voices agreeing; cacophony is your own noise in
 the mix. Your home, your rules, your noise.
 
-> **Status: v0.5.1, milestone M1 done (+ two bugfix rounds) + two M2 slices
-> (outbound s2s federation, device authorization flow).** Multi-account
-> capable but still single-tenant oriented, not audited, spec is a beta and
-> will change. Do not feed it your production identity yet.
+> **Status: v0.6.0, milestone M1 done (+ two bugfix rounds) + the M2 slices:
+> outbound s2s federation, device authorization flow, SQLite metadata,
+> upstream external IdP mode.** Multi-account capable but still single-tenant
+> oriented, not audited, spec is a beta and will change. Do not feed it your
+> production identity yet.
 
 ## What works (and what does not)
 
@@ -41,7 +43,7 @@ still beta.13-era). The full requirement-by-requirement audit lives in
 | **M1: IdP** | Login/consent HTML with server-side sessions, scrypt passwords, CSRF (double-submit + session-bound, rotated on every form render), login rate limiting | ✓ |
 | **M1: WACF** | `POST /token` — one-time code exchange; **HSAT minted only after a successful witnessed exchange** (§6.1/§6.7); `id_token` (EdDSA), `access_token`, plus `hsat` + pending `session` | ✓ |
 | **M1: WACF** | `GET/POST /userinfo` (OP token or HSAT), `GET/POST /logout` | ✓ |
-| **M1** | Accounts in `data/users.json` (scrypt-hashed, 0600), bootstrap admin, consent memory per client | ✓ |
+| **M1** | Accounts in `data/cacophony.db` (SQLite `users` table, scrypt-hashed, 0600), bootstrap admin, consent memory per client | ✓ |
 | **M1** | **Sensitive actions** (§6.6): 401 `{type, nonce, max_auth_age}` challenge → `X-P2-Sensitive-Solution` ID-token validation (signature, iss, aud, sub, nonce single-use + TTL + session-bound, auth_time ≤ max_auth_age, exp) → 403 on any failure | ✓ |
 | Certificates | Server identity: Ed25519 root key + self-signed server ID-Cert (CA=true, pathlen=0, keyCertSign, critical), persisted | ✓ |
 | Certificates | `POST /idcert` and `POST /idcert/generate` — actor ID-Cert from PKCS#10 CSR; pDN validated (uid = FID, CN = localpart, DC = domain, uniqueIdentifier = session id as **PrintableString**, §3.2); session ids 1–256 chars, no whitespace, **case-insensitive** comparisons | ✓ |
@@ -56,7 +58,8 @@ still beta.13-era). The full requirement-by-requirement audit lives in
 | Sessions | **Dev login** `POST /.p2/dev/login` | ✓ behind `CACOPHONY_DEV_LOGIN=1`, **off by default (404)** |
 | Sessions | SCIM provisioning — prose beta.16 still says MUST, but demotion to optional is proposed ([polyproto-dot-org#235](https://codeberg.org/polyphony/polyproto-dot-org/issues/235), Stage A, unmerged); embedded-IdP accounts until the spec moves | ✗ [M2] |
 | Sessions | **Input-constrained device flow** (§6.10): `POST /device/authorize` → codes; polling `POST /device/token` (`authorization_pending`/`slow_down`/`expired_token`/`access_denied`/HSAT); approval page on the verification_uri behind the OIDC web login; single-use device_code, brute-force-throttled user_code | ✓ |
-| Sessions | Bots (§6.9 — spec TODO upstream), upstream external IdP mode | ✗ (M2/M3) |
+| Sessions | **Upstream external IdP mode** (M2): `[auth.upstream_idp]` — home server as a confidential OIDC client (PKCE S256, `client_secret_basic`/`post`/`none`) toward a third-party OP; ID-token verification against the upstream JWKS (RS/PS/ES/EdDSA), (iss, sub) account binding with `preferred_username` localpart + auto-provision, embedded password login disabled | ✓ |
+| Sessions | Bots (§6.9 — spec TODO upstream) | ✗ (M3) |
 | RawR | `POST /resource/{rid}` — upload, client-chosen RID (charLimit configurable, 414 `RID_TOO_LONG`), required Content-Length (411), quota (413 `TOO_LARGE` + `remainingStorageBytes`), dedup by sha-256, `UPLOAD_FORBIDDEN` for foreign FIDs | ✓ |
 | RawR | `GET /resource/{rid}` — anonymous read of public resources; ambiguous 404 for private (read/info/upload-to-foreign-RID/delete all leak nothing) | ✓ |
 | RawR | `PUT /resource/{rid}` (ACL modify), `DELETE`, `GET /resource/{rid}/info/`, `GET /resource/resources`, `GET /resource/usage` | ✓ |
@@ -131,10 +134,35 @@ In the spec's multi-party diagram the home server then exchanges an
 authorization code with an upstream IdP as a confidential client; in this
 embedded deployment the home server **is** the IdP, so the actor's
 authenticated, CSRF-protected approval on the verification page is the
-witnessed exchange. The flow deliberately does **not** use the RFC 8628
-grant at `/token` (spec: "a custom device authorization flow is used") —
-but the standard `device_authorization_endpoint` discovery field points
-clients at `/.p2/core/v1/device/authorize`.
+witnessed exchange — or, with `[auth.upstream_idp]` configured (below), the
+witness is genuinely an external OP. The flow deliberately does **not** use
+the RFC 8628 grant at `/token` (spec: "a custom device authorization flow is
+used") — but the standard `device_authorization_endpoint` discovery field
+points clients at `/.p2/core/v1/device/authorize`.
+
+## Upstream external IdP login in one minute (M2, v0.6.0)
+
+```text
+the operator wants a REAL IdP (Keycloak, Authelia, …) for human logins
+  └─ cacophony.toml:
+       [auth.upstream_idp]
+       issuer            = "https://idp.example.com"
+       client_id         = "cacophony"
+       client_secret     = "…"          # auth_method = client_secret_basic
+  └─ GET  /login          → 302 to the OP authorize endpoint
+       (state + nonce + PKCE S256, single-use server-side record)
+  └─ GET  /callback/upstream?code&state
+       → token exchange (Basic auth + code_verifier)
+       → ID token verified against the OP JWKS: signature, iss, aud,
+         exp, iat, nonce (replay), sub
+       → account bound to (iss, sub); first login provisions it with
+         the preferred_username localpart (never steals an existing one)
+       → browser session established → 302 to `next`
+  └─ POST /login → 400: the embedded password login is OFF in this mode
+```
+
+The (iss, sub) binding is the SCIM §6.2.1 externalId direction; when SCIM
+lands, the same pair becomes the provisioning anchor.
 
 ## Quickstart
 
@@ -142,7 +170,7 @@ clients at `/.p2/core/v1/device/authorize`.
 npm install
 cp cacophony.example.toml cacophony.toml   # edit domain/public_base_url/credentials
 npm run dev                                # serves http://127.0.0.1:8477
-npm run smoke                              # 151-check end-to-end beta.16 conformance test
+npm run smoke                              # 160-check end-to-end beta.16 conformance test
 ```
 
 Bootstrap the first account on an empty data dir:
@@ -205,22 +233,22 @@ Behind a TLS-terminating reverse proxy, set `secure_cookies = true` (or serve
 
 ```
 data/                # 0700
+├── cacophony.db          # SQLite metadata (WAL, 0600): users, web_sessions,
+│                         # sessions (HSATs), foreign_sessions (FSAT hashes),
+│                         # device_grants, sensitive_nonces, resources
 ├── identity.json          # server CA key (JWK) + server ID-Cert (0600)
 ├── oidc_key.json          # Ed25519 OP signing key for ID tokens (0600)
-├── users.json             # accounts: scrypt password hashes + consent grants (0600)
-├── web_sessions.json      # browser login sessions (0600)
-├── sensitive_nonces.json  # sensitive-action challenge nonces, kept forever (§6.6.1, 0600)
-├── sessions.json          # HSAT session records (0600)
-├── foreign_sessions.json  # FSAT records — SHA-256 hashes only, never the tokens (§6.8, 0600)
-├── device_grants.json    # §6.10 device grants — hashed device codes; raw HSAT only until handout (0600)
-├── resources.json         # RID -> {sha256, size, owner, ACL} (0600)
+├── *.json.imported        # pre-0.6.0 JSON stores, kept after the one-shot import
 └── blobs/<sha256>         # content-addressed blobs, deduplicated (0600, dir 0700)
 ```
 
-SQLite is the planned replacement for the JSON metadata files (M2); blob
-storage stays content-addressed. The OP key is deliberately separate from the
-server CA key: different rotation lifetimes, revoking one must not force the
-other.
+Metadata lives in one SQLite file via Node's built-in `node:sqlite` driver —
+no native addon, no extra dependency. A pre-0.6.0 data dir is migrated
+automatically on first boot: each legacy JSON store is imported and renamed
+to `<name>.json.imported` (kept for forensics; the import is idempotent). Key
+material stays in dedicated files on purpose: the OP key is deliberately
+separate from the server CA key — different rotation lifetimes, revoking one
+must not force the other. Blob storage stays content-addressed.
 
 ## Roadmap
 
@@ -233,13 +261,22 @@ other.
   device_codes, smoke-tested through to a device-issued ID-Cert). **v0.5.1**
   — review round: device-flow login for anonymous browsers, the
   `POST /session/auth` SSRF-amplifier gate + `api` origin pinning, request
-  type validation, port-aware + validity-clamped federation caches. Remaining
-  M2 chunks: SCIM provisioning (externalId = `iss|sub` mapping) — kept on
-  the roadmap, but per
+  type validation, port-aware + validity-clamped federation caches. **v0.6.0
+  — the M2 remainder minus SCIM: SQLite metadata (node:sqlite, one db,
+  automatic JSON import on first boot) and upstream external IdP mode
+  (confidential OIDC client toward a third-party OP with ID-token
+  verification and (iss, sub)-bound auto-provisioning), plus two hardening
+  notes from the v0.5.1 review: s2s loopback/plain-http is now behind an
+  explicit `[s2s] allow_loopback` dev knob (default OFF — a FID with a
+  literal loopback domain must not be an SSRF vector on public instances),
+  and the §6.10 device-grant sweeper runs on a timer
+  (`[auth] device_sweep_interval_s`, default 60 s) in addition to the
+  piggyback sweep. Remaining M2 chunk: SCIM provisioning
+  (externalId = `iss|sub` mapping — the upstream-IdP binding already
+  stores exactly that pair) — kept on the roadmap, but per
   [polyproto-dot-org#235](https://codeberg.org/polyphony/polyproto-dot-org/issues/235)
   SCIM may end up optional-for-whoever-wants-it rather than MUST; watch that
-  issue. Then: SQLite metadata, upstream external IdP mode (confidential
-  client toward a third-party OP).
+  issue.
 - **M3**: gateway events over the event-bus seam (spec §10 opcodes; MQTT
   upstream proposal pending — see polyphony discussions), RawR redirects
   (308), previews, export/import (§12.7), migration redirects.
@@ -257,14 +294,39 @@ other.
   reachable. [josata](https://codeberg.org/mewi/josata) (Deno, third-party)
   serves only well-known + a non-spec `/.nonp2/...` idcert route and an OIDC
   *client* toward an upstream IdP — zero s2s surface, not a peer (though it
-  usefully models the upstream-external-IdP deployment that is on our M2
-  roadmap). Until then the two-instance self-federation smoke suite is the
+  usefully models the upstream-external-IdP deployment we shipped in v0.6.0).
+  Until then the two-instance self-federation smoke suite is the
   executable s2s control.
 - **Profiles**: §3.4 profile IDs have no routes in any implementation yet —
   tracked as an open question, not scheduled.
 
-## Design notes / known limitations (v0.5.1)
+## Design notes / known limitations (v0.6.0)
 
+- **v0.6.0 release** (SQLite metadata + upstream external IdP mode, both
+  smoke-tested; 160 checks):
+  - **SQLite via `node:sqlite`**: no native addon (better-sqlite3 would
+    need a per-platform build), WAL journaling, db 0600 inside the 0700 data
+    dir. The one-shot JSON import renames legacy files to `.json.imported`
+    instead of deleting them.
+  - **Upstream external IdP mode**: state + nonce + PKCE are kept in a
+    server-side single-use record (10 min TTL) — a server restart mid-login
+    simply fails that login. ID-token verification accepts the asymmetric
+    JOSE algs (RS/PS/ES/EdDSA), rejects `none`/HMAC, requires the issuer to
+    be https unless loopback or the explicit dev `allow_plain_http`.
+    Auto-provisioning takes only FREE usernames — an upstream identity can
+    never take over an existing local account; `provision = "existing"
+    restricts logins to pre-bound accounts.
+  - **s2s loopback is opt-in** (`[s2s] allow_loopback`, default OFF since
+    v0.6.0): previously loopback domains were always allowed over plain
+    http, which on a public instance is an SSRF vector toward the server's
+    own host. `host_overrides` remains the explicit dev knob for
+    loopback-to-loopback federation.
+  - **Device-grant sweeper on a timer** (`[auth] device_sweep_interval_s`,
+    default 60 s, 0 = off): an approved-but-never-polled grant no longer
+    keeps its raw HSAT until unrelated `/device/authorize` traffic runs the
+    piggyback sweep. Expired grants are retained for
+    `device_redeem_grace_s` (default 300 s) so late polls still get the
+    spec-defined `expired_token` instead of `invalid_grant`.
 - **v0.5.1 bugfix round** (external review of v0.5.0, all regression-tested,
   141 checks kept green + 10 new):
   - **Device-flow login for anonymous browsers was broken.** `safeNext()`
@@ -328,8 +390,8 @@ other.
 - **Dev/test federation knobs** (`[s2s]` in cacophony.toml): `host_overrides`
   maps domains to explicit base URLs so loopback instances can federate
   without DNS; `allow_plain_http` permits plain http:// for non-loopback
-  origins. Loopback origins may always use plain http. Both are off by
-  default; production federation is https + DNS.
+  origins; `allow_loopback` permits literal loopback domains (default OFF
+  since v0.6.0). All are off by default; production federation is https + DNS.
 - **v0.3.1 bugfix round** (found in external review, all regression-tested):
   login-error pages now ship a matching fresh CSRF cookie (retry after a
   wrong password works); logging in as a different account over a live
@@ -343,17 +405,21 @@ other.
   OIDC `login_required` redirect error (was a `/login` redirect);
   `npm start` pointed at the wrong build output.
 
-- **Embedded IdP, not the multi-party deployment of §6.1.** The spec models
+- **Embedded IdP by default; upstream-IdP mode since v0.6.0.** The spec models
   the home server as a confidential OIDC client toward a *separate* IdP;
-  cacophony hosts the OP in-process (the `oidc_discovery` field points at its
-  own `/.well-known/openid-configuration`). The client-facing contract is
-  preserved exactly — PKCE S256 public client, HSAT minted only at the token
-  endpoint after the witnessed exchange, client software never receives
-  upstream OIDC credentials. Upstream-external-IdP mode is M2.
+  cacophony defaults to hosting the OP in-process (the `oidc_discovery`
+  field points at its own `/.well-known/openid-configuration`). The
+  client-facing contract is preserved exactly — PKCE S256 public client, HSAT
+  minted only at the token endpoint after the witnessed exchange, client
+  software never receives upstream OIDC credentials. With
+  `[auth.upstream_idp]` configured, the spec's multi-party shape is live:
+  browser logins are witnessed by the external OP (and the embedded password
+  login is disabled).
 - **`sub` is the FID.** With no SCIM yet, ID-token `sub` = `user@domain`
   (mutable localpart!). §6.2.1's stable mapping (`iss|sub`, SCIM externalId)
   replaces it once SCIM lands; the internal immutable account id already
-  exists in `users.json` for that switch-over. Whether SCIM stays a MUST at
+  exists in the `users` table for that switch-over, and upstream-IdP accounts
+  already carry the (iss, sub) binding. Whether SCIM stays a MUST at
   all is an open spec question
   ([polyproto-dot-org#235](https://codeberg.org/polyphony/polyproto-dot-org/issues/235)) —
   either way that internal id is the migration anchor.

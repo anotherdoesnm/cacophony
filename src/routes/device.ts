@@ -5,8 +5,6 @@
 import { Hono } from "hono";
 import type { Context } from "hono";
 import { createHash, randomBytes } from "node:crypto";
-import { readFileSync, writeFileSync, existsSync, renameSync, chmodSync } from "node:fs";
-import { join } from "node:path";
 import { getConnInfo } from "@hono/node-server/conninfo";
 import type { CacophonyConfig } from "../config.js";
 import type { UserStore } from "../auth/accounts.js";
@@ -14,6 +12,7 @@ import { WebSessionStore, SESSION_COOKIE } from "../auth/websessions.js";
 import type { SessionStore } from "../sessions/store.js";
 import type { EventBus } from "../events/bus.js";
 import type { SessionRecord } from "../types.js";
+import type { Store } from "../storage/db.js";
 
 const CORE_BASE = "/.p2/core/v1";
 
@@ -49,67 +48,64 @@ interface DeviceGrant {
 }
 
 /**
- * How long an approved-but-unredeemed grant outlives its own expiry before the
- * sweeper force-drops it. The grace covers a poll racing just past expiry
- * (clock skew, in-flight request); without a bound the raw HSAT would linger
- * in device_grants.json forever if the device simply never polled again.
+ * How long an expired grant outlives its own expiry before the sweeper
+ * force-drops it. The grace covers polls racing just past expiry (clock skew,
+ * in-flight requests — they still get the spec-defined expired_token), and
+ * bounds how long an abandoned approved grant keeps its raw HSAT on disk.
+ * Overridable via [auth] device_redeem_grace_s (default 300).
  */
 const REDEEM_GRACE_S = 300;
 
 export class DeviceGrantStore {
-  private grants = new Map<string, DeviceGrant>();
-  private path: string;
+  private readonly db: Store;
+  private readonly graceSeconds: number;
 
-  constructor(dataDir: string) {
-    this.path = join(dataDir, "device_grants.json");
-    if (existsSync(this.path)) {
-      try {
-        const parsed = JSON.parse(readFileSync(this.path, "utf-8")) as DeviceGrant[];
-        for (const grant of parsed) this.grants.set(grant.deviceCodeHash, grant);
-        // Restarts must not resurrect already-handed-out (consumed) grants.
-        for (const [hash, grant] of this.grants) {
-          if (grant.state === "approved" && grant.hsat === null) this.grants.delete(hash);
-        }
-      } catch (error) {
-        console.error("[device] could not load device_grants.json:", error);
-      }
-    }
+  constructor(db: Store, redeemGraceSeconds: number = REDEEM_GRACE_S) {
+    this.db = db;
+    this.graceSeconds = Math.max(1, redeemGraceSeconds);
+    // Restarts must not resurrect already-handed-out (consumed) grants.
+    this.db.prepare("DELETE FROM device_grants WHERE state = 'approved' AND hsat IS NULL").run();
   }
 
-  private persist(): void {
-    // 0600 in the tmp file too: the raw (pre-handout) HSATs live in here.
-    const tmp = `${this.path}.tmp`;
-    writeFileSync(tmp, JSON.stringify(Array.from(this.grants.values())), { mode: 0o600 });
-    renameSync(tmp, this.path);
-    chmodSync(this.path, 0o600);
+  private rowToGrant(row: Record<string, unknown>): DeviceGrant {
+    const sessionRaw = row["session"] as string | null;
+    return {
+      deviceCodeHash: String(row["device_code_hash"]),
+      userCode: String(row["user_code"]),
+      state: String(row["state"]) as DeviceGrant["state"],
+      userId: String(row["user_id"]),
+      fid: String(row["fid"]),
+      hsat: (row["hsat"] as string | null) ?? null,
+      session: sessionRaw !== null ? (JSON.parse(sessionRaw) as SessionRecord) : null,
+      clientHint: (row["client_hint"] as string | null) ?? "",
+      interval: Number(row["interval"]),
+      nextPollAt: Number(row["next_poll_at"]),
+      expiresAt: Number(row["expires_at"]),
+    };
   }
 
   create(userCode: string, interval: number, ttlSeconds: number, clientHint: string): { deviceCode: string } {
     const deviceCode = randomBytes(32).toString("base64url");
     const now = Math.floor(Date.now() / 1000);
-    const grant: DeviceGrant = {
-      deviceCodeHash: createHash("sha256").update(deviceCode).digest("hex"),
-      userCode,
-      state: "pending",
-      userId: "",
-      fid: "",
-      hsat: null,
-      session: null,
-      clientHint,
-      interval,
-      nextPollAt: now + interval,
-      expiresAt: now + ttlSeconds,
-    };
-    this.grants.set(grant.deviceCodeHash, grant);
-    this.persist();
+    const hash = createHash("sha256").update(deviceCode).digest("hex");
+    this.db
+      .prepare(
+        `INSERT INTO device_grants (device_code_hash, user_code, state, user_id, fid, hsat, session,
+          client_hint, interval, next_poll_at, expires_at)
+         VALUES (?, ?, 'pending', '', '', NULL, NULL, ?, ?, ?, ?)`,
+      )
+      .run(hash, userCode, clientHint, interval, now + interval, now + ttlSeconds);
     return { deviceCode };
   }
 
   /** Poll: returns the grant plus whether the poll was in-interval. */
   poll(deviceCode: string): { grant: DeviceGrant; tooFast: boolean } | null {
     const hash = createHash("sha256").update(deviceCode).digest("hex");
-    const grant = this.grants.get(hash);
-    if (!grant) return null;
+    const row = this.db.prepare("SELECT * FROM device_grants WHERE device_code_hash = ?").get(hash) as
+      | Record<string, unknown>
+      | undefined;
+    if (row === undefined) return null;
+    const grant = this.rowToGrant(row);
     return { grant, tooFast: Math.floor(Date.now() / 1000) < grant.nextPollAt };
   }
 
@@ -118,14 +114,18 @@ export class DeviceGrantStore {
     const now = Math.floor(Date.now() / 1000);
     grant.interval += 5;
     grant.nextPollAt = now + grant.interval;
-    this.persist();
+    this.db
+      .prepare("UPDATE device_grants SET interval = ?, next_poll_at = ? WHERE device_code_hash = ?")
+      .run(grant.interval, grant.nextPollAt, grant.deviceCodeHash);
   }
 
   /** Mark a normal (in-interval) poll slot. */
   defer(grant: DeviceGrant): void {
     const now = Math.floor(Date.now() / 1000);
     grant.nextPollAt = now + grant.interval;
-    this.persist();
+    this.db
+      .prepare("UPDATE device_grants SET next_poll_at = ? WHERE device_code_hash = ?")
+      .run(grant.nextPollAt, grant.deviceCodeHash);
   }
 
   approve(grant: DeviceGrant, userId: string, fid: string, hsat: string, session: SessionRecord): void {
@@ -134,63 +134,63 @@ export class DeviceGrantStore {
     grant.fid = fid;
     grant.hsat = hsat;
     grant.session = session;
-    this.persist();
+    this.db
+      .prepare(
+        `UPDATE device_grants SET state = 'approved', user_id = ?, fid = ?, hsat = ?, session = ? WHERE device_code_hash = ?`,
+      )
+      .run(userId, fid, hsat, JSON.stringify(session), grant.deviceCodeHash);
   }
 
   deny(grant: DeviceGrant): void {
     grant.state = "denied";
-    this.persist();
+    this.db
+      .prepare("UPDATE device_grants SET state = 'denied' WHERE device_code_hash = ?")
+      .run(grant.deviceCodeHash);
   }
 
   /** Hand out the HSAT exactly once, then consume the grant. */
   redeem(grant: DeviceGrant): { hsat: string; session: SessionRecord } {
     const result = { hsat: grant.hsat!, session: grant.session! };
-    this.grants.delete(grant.deviceCodeHash);
-    this.persist();
+    this.db.prepare("DELETE FROM device_grants WHERE device_code_hash = ?").run(grant.deviceCodeHash);
     return result;
   }
 
   drop(grant: DeviceGrant): void {
-    this.grants.delete(grant.deviceCodeHash);
-    this.persist();
+    this.db.prepare("DELETE FROM device_grants WHERE device_code_hash = ?").run(grant.deviceCodeHash);
   }
 
   findByUserCode(userCode: string): DeviceGrant | null {
     const now = Math.floor(Date.now() / 1000);
-    for (const grant of this.grants.values()) {
-      if (grant.state === "pending" && grant.expiresAt > now && grant.userCode === userCode) {
-        return grant;
-      }
-    }
-    return null;
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM device_grants WHERE user_code = ? AND state = 'pending' AND expires_at > ?",
+      )
+      .all(userCode, now) as Array<Record<string, unknown>>;
+    return rows.length > 0 ? this.rowToGrant(rows[0]!) : null;
+  }
+
+  /** Expose persisted grants (used by tests/verification). */
+  listAll(): DeviceGrant[] {
+    const rows = this.db.prepare("SELECT * FROM device_grants").all() as Array<Record<string, unknown>>;
+    return rows.map((row) => this.rowToGrant(row));
   }
 
   /**
-   * Sweeper: expired grants are deleted (their polls answer expired_token
-   * once, then unknown). Approved-but-unredeemed ones are kept until
-   * expiry + REDEEM_GRACE_S (so a poll racing just past expiry still gets
-   * its HSAT), then force-dropped — the raw HSAT must not linger on disk
-   * indefinitely just because the device never polled again.
+   * Sweeper: expired grants are dropped only past expiry + grace (the grace
+   * keeps the spec-defined answers available to polls racing just past
+   * expiry) — and it bounds how long an abandoned approved grant keeps its
+   * raw HSAT on disk (approved-with-HSAT and plain expired grants alike).
+   *
+   * v0.6.0: runs on a timer (auth.device_sweep_interval_s) in addition to
+   * piggybacking on /device/authorize, so an abandoned approved grant does
+   * not wait for unrelated traffic before its HSAT is dropped.
    */
   sweepExpired(): number {
     const now = Math.floor(Date.now() / 1000);
-    let dropped = 0;
-    for (const [hash, grant] of this.grants) {
-      if (grant.state === "approved" && grant.hsat !== null) {
-        // Raw HSAT still on disk: bounded by expiry + grace, then force-dropped.
-        if (grant.expiresAt + REDEEM_GRACE_S <= now) {
-          this.grants.delete(hash);
-          dropped += 1;
-        }
-        continue;
-      }
-      if (grant.expiresAt <= now) {
-        this.grants.delete(hash);
-        dropped += 1;
-      }
-    }
-    if (dropped > 0) this.persist();
-    return dropped;
+    const result = this.db
+      .prepare("DELETE FROM device_grants WHERE expires_at + ? <= ?")
+      .run(this.graceSeconds, now);
+    return Number(result.changes);
   }
 }
 

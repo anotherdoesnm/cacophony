@@ -6,6 +6,24 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parse } from "smol-toml";
 
+export interface UpstreamIdpConfig {
+  /** Upstream OP issuer identifier (the `iss` the ID token must carry). */
+  issuer: string;
+  /** Confidential client registration at the upstream OP. */
+  client_id: string;
+  /** Omitted for a public ("none") client auth method. */
+  client_secret?: string;
+  /** Requested scopes; `openid` is always included. Default: "openid". */
+  scopes: string;
+  /** Token endpoint auth: client_secret_basic | client_secret_post | none. */
+  auth_method: "client_secret_basic" | "client_secret_post" | "none";
+  /** Allow an http:// upstream issuer — dev/test only (loopback is always allowed). */
+  allow_plain_http: boolean;
+  /** `auto`: create the local account on first login; `existing`: only
+   * pre-existing (upstream-bound) accounts may log in. Default: `auto`. */
+  provision: "auto" | "existing";
+}
+
 export interface CacophonyConfig {
   server: {
     domain: string;
@@ -46,8 +64,19 @@ export interface CacophonyConfig {
     device_user_code_ttl_s: number;
     /** §6.10 polling interval in seconds; slow_down adds 5 s each time. */
     device_poll_interval_s: number;
+    /** Periodic device-grant sweeper interval in seconds (0 disables the timer;
+     * the sweeper also piggybacks on every /device/authorize). Default 60. */
+    device_sweep_interval_s: number;
+    /** Retention past expiry for device grants before the sweeper drops them
+     * (bounded raw-HSAT / stale-grant life; late polls still answer the
+     * spec-defined expired_token inside this window). Default 300. */
+    device_redeem_grace_s: number;
     /** `auto` derives from public_base_url scheme; `true`/`false` force. */
     secure_cookies: "auto" | boolean;
+    /** Upstream external IdP mode: when set, browser login is delegated to this
+     * OP and the embedded password login is disabled (spec §6.1 "upstream IdP
+     * deployment", M2). Null/absent = embedded-IdP login. */
+    upstream_idp?: UpstreamIdpConfig;
   };
   oidc: {
     /** Issuer identifier. Defaults to server.public_base_url. */
@@ -70,6 +99,10 @@ export interface CacophonyConfig {
   s2s: {
     /** Allow plain http:// for outbound federation requests (dev/test only). */
     allow_plain_http: boolean;
+    /** Allow loopback targets over plain http for outbound federation
+     * (dev/test only — a FID with a literal loopback domain is an SSRF
+     * vector on public instances; default off since v0.6.0). */
+    allow_loopback: boolean;
     /** Per-request timeout for outbound federation fetches. */
     timeout_ms: number;
     /** Dev/test: domain -> base URL map so loopback instances can federate without DNS. */
@@ -103,7 +136,10 @@ const DEFAULTS: CacophonyConfig = {
     keytrial_ttl_s: 300,
     device_user_code_ttl_s: 600,
     device_poll_interval_s: 5,
+    device_sweep_interval_s: 60,
+    device_redeem_grace_s: 300,
     secure_cookies: "auto",
+    upstream_idp: undefined,
   },
   oidc: {
     issuer: "",
@@ -120,6 +156,7 @@ const DEFAULTS: CacophonyConfig = {
   },
   s2s: {
     allow_plain_http: false,
+    allow_loopback: false,
     timeout_ms: 8000,
     host_overrides: {},
   },
@@ -214,6 +251,39 @@ export function loadConfig(configPath?: string): CacophonyConfig {
   if (process.env["CACOPHONY_DEVICE_POLL_INTERVAL_S"]) {
     config.auth.device_poll_interval_s = Number(process.env["CACOPHONY_DEVICE_POLL_INTERVAL_S"]);
   }
+  if (process.env["CACOPHONY_DEVICE_SWEEP_INTERVAL_S"]) {
+    config.auth.device_sweep_interval_s = Number(process.env["CACOPHONY_DEVICE_SWEEP_INTERVAL_S"]);
+  }
+  if (process.env["CACOPHONY_DEVICE_GRACE_S"]) {
+    config.auth.device_redeem_grace_s = Number(process.env["CACOPHONY_DEVICE_GRACE_S"]);
+  }
+
+  // --- [auth.upstream_idp] -----------------------------------------------------
+  const envIssuer = process.env["CACOPHONY_UPSTREAM_IDP_ISSUER"];
+  const envClientId = process.env["CACOPHONY_UPSTREAM_IDP_CLIENT_ID"];
+  if (envIssuer && envClientId) {
+    const fileUpstream = (config.auth.upstream_idp ?? {}) as Partial<UpstreamIdpConfig>;
+    config.auth.upstream_idp = {
+      issuer: envIssuer,
+      client_id: envClientId,
+      client_secret: process.env["CACOPHONY_UPSTREAM_IDP_CLIENT_SECRET"] ?? fileUpstream.client_secret,
+      scopes: fileUpstream.scopes ?? "openid",
+      auth_method: fileUpstream.auth_method ?? "client_secret_basic",
+      allow_plain_http: fileUpstream.allow_plain_http ?? false,
+      provision: fileUpstream.provision ?? "auto",
+    };
+  }
+  if (config.auth.upstream_idp) {
+    const upstream = config.auth.upstream_idp;
+    if (!upstream.scopes.split(/\s+/).includes("openid")) {
+      upstream.scopes = `openid ${upstream.scopes}`.trim();
+    }
+    if (upstream.auth_method !== "none" && !upstream.client_secret) {
+      throw new Error(
+        "[config] auth.upstream_idp requires client_secret unless auth_method = \"none\" (CACOPHONY_UPSTREAM_IDP_CLIENT_SECRET)",
+      );
+    }
+  }
 
   // --- [s2s] -----------------------------------------------------------------
   const s2sAllowHttp = process.env["CACOPHONY_S2S_ALLOW_HTTP"]
@@ -221,6 +291,12 @@ export function loadConfig(configPath?: string): CacophonyConfig {
     : null;
   if (s2sAllowHttp !== null) {
     config.s2s.allow_plain_http = s2sAllowHttp;
+  }
+  const s2sAllowLoopback = process.env["CACOPHONY_S2S_ALLOW_LOOPBACK"]
+    ? boolEnv(process.env["CACOPHONY_S2S_ALLOW_LOOPBACK"])
+    : null;
+  if (s2sAllowLoopback !== null) {
+    config.s2s.allow_loopback = s2sAllowLoopback;
   }
   if (process.env["CACOPHONY_S2S_TIMEOUT_MS"]) {
     config.s2s.timeout_ms = Number(process.env["CACOPHONY_S2S_TIMEOUT_MS"]);

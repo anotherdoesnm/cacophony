@@ -2,12 +2,11 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-import { existsSync, readFileSync, writeFileSync, renameSync, chmodSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { join } from "node:path";
 import type { CacophonyConfig } from "../config.js";
 import type { OidcSigningKey } from "./keys.js";
 import { parseJwt, verifyJwtSignature } from "./jwt.js";
+import type { Store } from "../storage/db.js";
 
 /**
  * Nonce of ASCII printable characters excluding space (0x21-0x7E), spec §4.3.1/§4.4/§6.6.1.
@@ -33,32 +32,16 @@ interface StoredNonce {
 
 /**
  * Sensitive-action challenge nonces (spec §6.6):
- * 32-64 ASCII printable characters, unique forever (persisted at
- * data/sensitive_nonces.json), bound to the session (FID + HSAT hash) that
- * requested them, expired by [auth].challenge_ttl_s, single-use.
+ * 32-64 ASCII printable characters, unique forever (table `sensitive_nonces`
+ * in data/cacophony.db, v0.6.0 — sensitive_nonces.json is imported on first
+ * open), bound to the session (FID + HSAT hash) that requested them, expired
+ * by [auth].challenge_ttl_s, single-use.
  */
 export class SensitiveNonceStore {
-  private nonces = new Map<string, StoredNonce>();
-  private path: string;
+  private readonly db: Store;
 
-  constructor(dataDir: string, private ttlSeconds: number) {
-    this.path = join(dataDir, "sensitive_nonces.json");
-    if (existsSync(this.path)) {
-      try {
-        const parsed = JSON.parse(readFileSync(this.path, "utf-8")) as StoredNonce[];
-        for (const entry of parsed) this.nonces.set(entry.nonce, entry);
-      } catch (error) {
-        console.error("[sensitive] could not load sensitive_nonces.json:", error);
-      }
-    }
-  }
-
-  private persist(): void {
-    const tmp = `${this.path}.tmp`;
-    writeFileSync(tmp, JSON.stringify(Array.from(this.nonces.values())), { mode: 0o600 });
-    renameSync(tmp, this.path);
-    // Nonces are proof-of-work records for sensitive actions: private.
-    chmodSync(this.path, 0o600);
+  constructor(db: Store, private ttlSeconds: number) {
+    this.db = db;
   }
 
   /** Issue a fresh challenge nonce bound to (fid, hsat). */
@@ -66,37 +49,49 @@ export class SensitiveNonceStore {
     let nonce = asciiNonce(length);
     // §6.6.1: stored server-side forever to assure uniqueness across all
     // encountered nonces — regenerate on the (cosmically unlikely) collision.
-    while (this.nonces.has(nonce)) {
+    while (this.db.prepare("SELECT nonce FROM sensitive_nonces WHERE nonce = ?").get(nonce) !== undefined) {
       nonce = asciiNonce(length);
     }
     const now = Math.floor(Date.now() / 1000);
-    this.nonces.set(nonce, {
-      nonce,
-      fid,
-      tokenHash: hsatTokenHash(hsat),
-      issuedAt: now,
-      expiresAt: now + this.ttlSeconds,
-      consumedAt: null,
-    });
-    this.persist();
+    this.db
+      .prepare(
+        `INSERT INTO sensitive_nonces (nonce, fid, token_hash, issued_at, expires_at, consumed_at)
+         VALUES (?, ?, ?, ?, ?, NULL)`,
+      )
+      .run(nonce, fid, hsatTokenHash(hsat), now, now + this.ttlSeconds);
     return nonce;
   }
 
   /** Look up an issued, unconsumed, unexpired nonce. */
   peek(nonce: string): StoredNonce | null {
-    const entry = this.nonces.get(nonce);
-    if (!entry || entry.consumedAt !== null) return null;
-    if (entry.expiresAt <= Math.floor(Date.now() / 1000)) return null;
-    return entry;
+    return this.rowToNonce(
+      this.db.prepare("SELECT * FROM sensitive_nonces WHERE nonce = ?").get(nonce),
+    );
   }
 
   /** Single-use consumption (must happen before performing the action). */
   consume(nonce: string): boolean {
-    const entry = this.nonces.get(nonce);
-    if (!entry || entry.consumedAt !== null) return false;
-    entry.consumedAt = Math.floor(Date.now() / 1000);
-    this.persist();
-    return true;
+    // Guarded UPDATE: only an unconsumed row flips — a racing second
+    // consumption loses cleanly.
+    const result = this.db
+      .prepare("UPDATE sensitive_nonces SET consumed_at = ? WHERE nonce = ? AND consumed_at IS NULL")
+      .run(Math.floor(Date.now() / 1000), nonce);
+    return result.changes > 0;
+  }
+
+  private rowToNonce(row: Record<string, unknown> | undefined): StoredNonce | null {
+    if (row === undefined) return null;
+    const nonce: StoredNonce = {
+      nonce: String(row["nonce"]),
+      fid: String(row["fid"]),
+      tokenHash: String(row["token_hash"]),
+      issuedAt: Number(row["issued_at"]),
+      expiresAt: Number(row["expires_at"]),
+      consumedAt: (row["consumed_at"] as number | null) ?? null,
+    };
+    if (nonce.consumedAt !== null) return null;
+    if (nonce.expiresAt <= Math.floor(Date.now() / 1000)) return null;
+    return nonce;
   }
 }
 

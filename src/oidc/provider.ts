@@ -20,6 +20,8 @@ import type { OidcSigningKey } from "./keys.js";
 import { exportPublicJwk, jwksDocument } from "./keys.js";
 import { AuthCodeStore, parseScope } from "./codes.js";
 import { signIdToken, pkceChallengeFromVerifier, isPkceVerifierShape } from "./jwt.js";
+import type { UpstreamIdp } from "./upstream.js";
+import { UpstreamError } from "./upstream.js";
 import { randomBytes } from "node:crypto";
 
 const PRELOGIN_CSRF_COOKIE = "cacophony_csrf";
@@ -35,6 +37,10 @@ interface OidcDependencies {
   events: EventBus;
   key: OidcSigningKey;
   limiter: LoginRateLimiter;
+  /** Upstream external IdP mode (M2): non-null when [auth.upstream_idp] is
+   * configured — browser login delegates to the upstream OP and the embedded
+   * password login is disabled. */
+  upstream: UpstreamIdp | null;
 }
 
 /** The authorize request parameters, validated. */
@@ -201,7 +207,7 @@ function loginForm(nextParam: string, error: string, username: string, csrf: str
  */
 export function oidcProvider(deps: OidcDependencies): Hono {
   const route = new Hono();
-  const { config, users, webSessions, sessions, events, key, limiter } = deps;
+  const { config, users, webSessions, sessions, events, key, limiter, upstream } = deps;
   const codes = new AuthCodeStore(config.oidc.code_ttl_s);
   const accessTokens = new Map<string, AccessTokenRecord>();
 
@@ -274,75 +280,116 @@ export function oidcProvider(deps: OidcDependencies): Hono {
 
   // --- login -------------------------------------------------------------------
 
-  route.get("/login", (c) => {
-    // Fresh double-submit token for this login form; the cookie is set in the
-    // same response the form is rendered in, so POST /login can compare them.
-    const nextParam = safeNext(c.req.query("next"));
-    return renderLoginForm(c, nextParam, "", "", 200);
-  });
-
-  route.post("/login", async (c) => {
-    const form = (await c.req.parseBody()) as Record<string, string | undefined>;
-    const username = (form["username"] ?? "").trim();
-    const password = form["password"] ?? "";
-    const nextParam = safeNext(form["next"]);
-    const cookies = parseCookies(c.req.header("Cookie"));
-    const ip = clientIp(c);
-
-    if (!cookies[PRELOGIN_CSRF_COOKIE] || !verifyPreSessionCsrf(cookies[PRELOGIN_CSRF_COOKIE], form["csrf"])) {
-      return renderLoginForm(c, nextParam, "Session expired — please try signing in again.", username, 403);
-    }
-
-    const retryAfterMs = limiter.retryAfterMs(ip, username);
-    if (retryAfterMs > 0) {
-      c.header("Retry-After", String(Math.ceil(retryAfterMs / 1000)));
-      return c.html(
-        page(
-          "Too many attempts",
-          `<h1>Too many attempts</h1><p class="error">Too many failed logins. Try again in ${Math.ceil(retryAfterMs / 1000)} seconds.</p>`,
-        ),
-        429,
-      );
-    }
-
-    if (!username || !password) {
-      return renderLoginForm(c, nextParam, "Enter username and password.", username, 400);
-    }
-
-    const user = await users.login(username, password);
-    if (!user) {
-      limiter.recordFailure(ip, username);
-      events.publish({ kind: "auth.login.failed", fid: `${username.toLowerCase()}@${config.server.domain}` });
-      return renderLoginForm(c, nextParam, "Invalid username or password.", username, 401);
-    }
-
-    limiter.reset(ip, username);
-    const fid = users.fid(user, config.server.domain);
-
-    // Fresh login: reuse the browser session only when it belongs to the SAME
-    // account (prompt=login re-authentication refreshes auth_time). A session
-    // for a DIFFERENT account must never survive a login for this one — the
-    // old session is destroyed and a new sid is issued with a fresh cookie.
-    const existingSid = cookies[SESSION_COOKIE];
-    const existingSession = existingSid !== undefined ? webSessions.get(existingSid) : null;
-    if (existingSession !== null && existingSession.userId === user.id) {
-      webSessions.touchAuthTime(existingSid!);
-    } else {
-      if (existingSid !== undefined) {
-        webSessions.destroy(existingSid);
+  if (upstream !== null) {
+    // Upstream external IdP mode: /login starts the confidential-client
+    // authorization-code flow at the upstream OP; the embedded password
+    // login is disabled entirely. Upstream failures render as pages (with
+    // the UpstreamError status) instead of a generic 500.
+    const upstreamFailure = (c: Context, error: unknown): Response => {
+      if (error instanceof UpstreamError) {
+        return c.html(
+          page(
+            "Upstream IdP error",
+            `<h1>Upstream IdP error</h1><p>${escapeHtml(error.message)}</p>`,
+          ),
+          error.status,
+        );
       }
-      const created = webSessions.create(user.id, fid);
-      setCookie(c, SESSION_COOKIE, created.sid, {
-        maxAge: config.auth.web_session_ttl_s,
-        secure: useSecureCookies(),
-      });
-    }
-    // Proof for GET /authorize that this interactive login just happened
-    // (satisfies prompt=login once; consumed there).
-    setCookie(c, REAUTH_COOKIE, "1", { maxAge: 60, secure: useSecureCookies() });
-    events.publish({ kind: "auth.login.succeeded", fid });
-    return c.redirect(nextParam);
-  });
+      throw error as Error;
+    };
+    route.get("/login", async (c) => {
+      try {
+        return await upstream.redirectToUpstream(c, safeNext(c.req.query("next")));
+      } catch (error) {
+        return upstreamFailure(c, error);
+      }
+    });
+    route.post("/login", (c) =>
+      c.html(
+        page(
+          "Login delegated",
+          `<h1>Login is delegated</h1><p>This instance delegates sign-in to its upstream identity provider. <a href="/login">Start the upstream login</a>.</p>`,
+        ),
+        400,
+      ),
+    );
+    route.get("/callback/upstream", async (c) => {
+      try {
+        return await upstream.handleCallback(c);
+      } catch (error) {
+        return upstreamFailure(c, error);
+      }
+    });
+  } else {
+    route.get("/login", (c) => {
+      // Fresh double-submit token for this login form; the cookie is set in the
+      // same response the form is rendered in, so POST /login can compare them.
+      const nextParam = safeNext(c.req.query("next"));
+      return renderLoginForm(c, nextParam, "", "", 200);
+    });
+
+    route.post("/login", async (c) => {
+      const form = (await c.req.parseBody()) as Record<string, string | undefined>;
+      const username = (form["username"] ?? "").trim();
+      const password = form["password"] ?? "";
+      const nextParam = safeNext(form["next"]);
+      const cookies = parseCookies(c.req.header("Cookie"));
+      const ip = clientIp(c);
+
+      if (!cookies[PRELOGIN_CSRF_COOKIE] || !verifyPreSessionCsrf(cookies[PRELOGIN_CSRF_COOKIE], form["csrf"])) {
+        return renderLoginForm(c, nextParam, "Session expired — please try signing in again.", username, 403);
+      }
+
+      const retryAfterMs = limiter.retryAfterMs(ip, username);
+      if (retryAfterMs > 0) {
+        c.header("Retry-After", String(Math.ceil(retryAfterMs / 1000)));
+        return c.html(
+          page(
+            "Too many attempts",
+            `<h1>Too many attempts</h1><p class="error">Too many failed logins. Try again in ${Math.ceil(retryAfterMs / 1000)} seconds.</p>`,
+          ),
+          429,
+        );
+      }
+
+      if (!username || !password) {
+        return renderLoginForm(c, nextParam, "Enter username and password.", username, 400);
+      }
+
+      const user = await users.login(username, password);
+      if (!user) {
+        limiter.recordFailure(ip, username);
+        events.publish({ kind: "auth.login.failed", fid: `${username.toLowerCase()}@${config.server.domain}` });
+        return renderLoginForm(c, nextParam, "Invalid username or password.", username, 401);
+      }
+      limiter.reset(ip, username);
+      const fid = users.fid(user, config.server.domain);
+
+      // Fresh login: reuse the browser session only when it belongs to the SAME
+      // account (prompt=login re-authentication refreshes auth_time). A session
+      // for a DIFFERENT account must never survive a login for this one — the
+      // old session is destroyed and a new sid is issued with a fresh cookie.
+      const existingSid = cookies[SESSION_COOKIE];
+      const existingSession = existingSid !== undefined ? webSessions.get(existingSid) : null;
+      if (existingSession !== null && existingSession.userId === user.id) {
+        webSessions.touchAuthTime(existingSid!);
+      } else {
+        if (existingSid !== undefined) {
+          webSessions.destroy(existingSid);
+        }
+        const created = webSessions.create(user.id, fid);
+        setCookie(c, SESSION_COOKIE, created.sid, {
+          maxAge: config.auth.web_session_ttl_s,
+          secure: useSecureCookies(),
+        });
+      }
+      // Proof for GET /authorize that this interactive login just happened
+      // (satisfies prompt=login once; consumed there).
+      setCookie(c, REAUTH_COOKIE, "1", { maxAge: 60, secure: useSecureCookies() });
+      events.publish({ kind: "auth.login.succeeded", fid });
+      return c.redirect(nextParam);
+    });
+  }
 
   // --- authorization endpoint ---------------------------------------------------
 

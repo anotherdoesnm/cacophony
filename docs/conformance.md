@@ -4,7 +4,7 @@ SPDX-FileCopyrightText: 2026 Cacophony contributors
 SPDX-License-Identifier: MPL-2.0
 -->
 
-# Cacophony v0.5.1 — polyproto-core v1.0-beta.16 conformance audit
+# Cacophony v0.6.0 — polyproto-core v1.0-beta.16 conformance audit
 
 Audited against **beta.16** of the polyproto-core specification
 (polyproto.org, `docs/protocols/core.md` of the
@@ -18,10 +18,14 @@ federation, `POST /session/auth` completion, FSATs) on top of the v0.3.0
 audit + the v0.3.1 bugfix round; v0.5.0 added the §6.10 device flow and
 v0.5.1 a second review round (anonymous device-flow login, the
 `POST /session/auth` SSRF gate + `api` origin pinning, request type
-validation, port-aware + validity-clamped federation caches). Every new
-behavior is covered by the smoke suite (now 151 checks, including a full
-cross-instance key trial and the §6.10 device flow through to a device
-ID-Cert).
+validation, port-aware + validity-clamped federation caches). v0.6.0 adds
+the M2 remainder minus SCIM: SQLite metadata storage (`node:sqlite`, with
+automatic import of the pre-0.6.0 JSON stores) and **upstream external IdP
+mode** (confidential OIDC client toward a third-party OP), plus two hardening
+notes from the v0.5.1 review (s2s loopback dev-gated by default, periodic
+device-grant sweeper). Every new behavior is covered by the smoke suite
+(now 160 checks, including a full cross-instance key trial, the §6.10 device
+flow through to a device ID-Cert, and the upstream-IdP browser login).
 
 Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 **prose > SDK > stale OpenAPI** and note the discrepancy below.
@@ -70,13 +74,13 @@ Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 | Requirement | Status | Notes |
 | --- | --- | --- |
 | §6.1 sentient actors authenticate via OIDC Authorization Code Flow + PKCE | **yes** | `/authorize`, `/login`, `/authorize/consent`, `/token`. Public clients only (`token_endpoint_auth_methods_supported: ["none"]`); PKCE **S256 only** — plain rejected (§6.7's explicit rule). `prompt=none` + stale `max_age` → `login_required` redirect error (OIDC Core §3.1.2.1; regression-tested). |
-| §6.1 the WACF: authorization code exchanges initiated by the home server; client software receives an HSAT, not OIDC tokens | **yes*** | *Documented deviation: the IdP is embedded in cacophony (one process), so the "witnessing" happens at cacophony's own token endpoint — the HSAT is minted only inside `POST /token` after a successful PKCE code exchange, and the pending session record (§6.4.1) is committed before the response. Upstream external-IdP mode (home server as confidential OIDC client toward a third-party OP) is M2. The one spec-permitted place where client software handles an ID token directly — the sensitive-action proof (§6.1 tip) — works exactly as written. |
-| §6.2 SCIM provisioning; §6.2.1 externalId = `percent(iss)|percent(sub)` | **partial** | No SCIM endpoints yet (M2); accounts live in `data/users.json` (scrypt, 0600, bootstrap admin). The internal immutable account id exists precisely to become the SCIM/`sub` anchor. **Requirement status:** the beta.16 prose still mandates SCIM 2.0 in the service-provider role for home servers (checked 2026-12-22), but demoting it to optional is proposed in [polyproto-dot-org#235](https://codeberg.org/polyphony/polyproto-dot-org/issues/235) (ava, 2026-09-24: "keep SCIM defined for entities that want it, but not make it a MUST criteria"; PURR/Stage A, open — unmerged). Cacophony's embedded-IdP provisioning follows that direction; the deviation from today's prose MUST stays flagged here until the spec moves. |
+| §6.1 the WACF: authorization code exchanges initiated by the home server; client software receives an HSAT, not OIDC tokens | **yes** | Both deployments live. Default: the IdP is embedded in cacophony (one process), so the "witnessing" happens at cacophony's own token endpoint — the HSAT is minted only inside `POST /token` after a successful PKCE code exchange, and the pending session record (§6.4.1) is committed before the response. Since v0.6.0 `[auth.upstream_idp]` switches the browser login to the spec's multi-party shape: cacophony is a confidential OIDC client (PKCE S256 + `client_secret_basic`/`post`/`none`) toward an external OP, the ID token is verified against the upstream JWKS (signature incl. RS/PS/ES/EdDSA, iss, aud, exp, iat, nonce-replay, sub), and the account is bound to (iss, sub). The one spec-permitted place where client software handles an ID token directly — the sensitive-action proof (§6.1 tip) — works exactly as written. |
+| §6.2 SCIM provisioning; §6.2.1 externalId = `percent(iss)|percent(sub)` | **partial** | No SCIM endpoints yet (M2); accounts live in the `users` table of `data/cacophony.db` (scrypt, 0600, bootstrap admin; upstream-IdP accounts carry no local password and store the (iss, sub) binding — the exact pair §6.2.1's externalId encodes, so the SCIM anchor already exists in the schema). The internal immutable account id exists precisely to become the SCIM/`sub` anchor. **Requirement status:** the beta.16 prose still mandates SCIM 2.0 in the service-provider role for home servers (checked 2026-12-22), but demoting it to optional is proposed in [polyproto-dot-org#235](https://codeberg.org/polyphony/polyproto-dot-org/issues/235) (ava, 2026-09-24: "keep SCIM defined for entities that want it, but not make it a MUST criteria"; PURR/Stage A, open — unmerged). Cacophony's embedded-IdP and upstream-IdP provisioning both follow that direction; the deviation from today's prose MUST stays flagged here until the spec moves. |
 | §6.3 OIDC scopes `p2:core:fid:manage[:persist]` | **no** [M2] | No FID self-service yet; localpart changes arrive with SCIM. |
 | §6.4 HSATs are opaque tokens issued by the home server | **yes** | 32-byte base64url randoms; one active token per session. |
 | §6.4.1 session record fields; pending until initial ID-Cert; committed before token delivery; rejected ID-CSRs don't consume the allowance; revocation synchronous | **yes** | Same wire keys as the beta.13 OpenAPI models; camelCase; `sessionId`/`idCertSerial` null while pending (prose-accurate). |
-| §6.5 account creation via OIDC+SCIM | **partial** | Embedded-IdP path: bootstrap admin / pre-seeded users; no self-service registration (SCIM, M2). |
-| §6.6 sensitive actions: 401 `{type: "sensitive_action_required", nonce, max_auth_age: 120}`; nonce 32–64 printable-no-space, unique forever, stored server-side | **yes** | `data/sensitive_nonces.json` keeps every nonce (consumed or not) forever, per §6.6.1; uniqueness checked at issuance. |
+| §6.5 account creation via OIDC+SCIM | **partial** | Embedded-IdP path: bootstrap admin / pre-seeded users; upstream-IdP path: auto-provision on first login from (iss, sub) + `preferred_username` (`provision = "auto"`, default) or pre-bound accounts only (`provision = "existing"`); no self-service registration (SCIM, M2). |
+| §6.6 sensitive actions: 401 `{type: "sensitive_action_required", nonce, max_auth_age: 120}`; nonce 32–64 printable-no-space, unique forever, stored server-side | **yes** | The `sensitive_nonces` table in `data/cacophony.db` keeps every nonce (consumed or not) forever, per §6.6.1; uniqueness checked at issuance. |
 | §6.6.2 client behavior: re-auth with `prompt=login`, `max_age=0`, `nonce`, `scope=openid` | **yes** | All four parameters supported and exercised in the smoke test (prompt=login forces re-authentication and refreshes `auth_time`; max_age honored). |
 | §6.6.3 validation: signature under JWKS, iss, aud (exactly the client id, additional audiences rejected), sub == session subject, nonce single-use + unexpired + matching, auth_time present and `now − auth_time ≤ max_auth_age`, exp | **yes** | Implemented in full; any failure → 403 (a JSON-null JWT header is a malformed proof → 403, regression-tested); the nonce is consumed before performing the action; failed proofs do **not** burn the nonce. **Deviation:** aud is the *public client's* client_id (the home server and OP are the same process in the embedded deployment — there is no separate "home server's OIDC client ID" toward itself). |
 | §6.7 witnessed login: HSAT after exchange; one initial ID-Cert per HSAT; additional issuance = sensitive action; same-key renewal not sensitive | **yes** | Renewal per §9.1. |
@@ -138,8 +142,9 @@ Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
    pending (prose §6.4.1) — the OpenAPI model does not express it.
 6. RID `charLimit`: OpenAPI default 64 vs beta.16 §12.7's own export
    examples exceeding it — we default to 128 and report the value.
-7. Embedded IdP vs §6.1's separate-IdP deployment: see the M1 table row —
-   the client-facing contract is preserved; upstream-external-IdP mode is M2.
+7. Embedded IdP (default) vs §6.1's separate-IdP deployment: the client-facing
+   contract is preserved; since v0.6.0 the upstream-external-IdP deployment is
+   a config switch (`[auth.upstream_idp]`).
 8. `sub` = FID for now (mutable localpart) — switches to the stable internal
    account id when SCIM identity mapping (§6.2.1) lands. If
    [polyproto-dot-org#235](https://codeberg.org/polyphony/polyproto-dot-org/issues/235)
@@ -176,7 +181,7 @@ profile routes — milestones M2/M3; see README for the plan. (`/device/authoriz
 and `/device/token` are implemented — see the §6.10 row.)
 
 stimmgabel (the ecosystem conformance test suite) is not published yet —
-`npm run smoke` (141 checks) remains the executable conformance control, plus
+`npm run smoke` (160 checks) remains the executable conformance control, plus
 `scripts/openssl_check.ts` for DER-level inspection of issued certificates.
 The M2 slice is smoke-tested across two live cacophony instances (the actor's
 home server issues the real cert; the authenticating server fetches and
@@ -197,6 +202,6 @@ an OIDC *client* flow toward an upstream IdP; it has **no** s2s surface at all
 (no server/actor cert serving, no key trials), so it cannot act as an s2s peer
 in principle today. Its one useful signal for cacophony: it models the
 multi-party deployment (home server as OIDC client toward an external IdP) —
-the same mode our roadmap calls "upstream external IdP mode" (M2). Until
+the mode cacophony ships since v0.6.0 (`[auth.upstream_idp]`). Until
 sonata's federation routes are complete, the two-instance self-federation
 smoke suite remains the only executable s2s conformance control.

@@ -2,11 +2,10 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-import { readFileSync, writeFileSync, existsSync, renameSync, chmodSync } from "node:fs";
-import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import type { SessionRecord } from "../types.js";
 import type { EventBus } from "../events/bus.js";
+import type { Store } from "../storage/db.js";
 
 interface StoredSession extends SessionRecord {
   fid: string;
@@ -18,7 +17,8 @@ interface StoredSession extends SessionRecord {
 }
 
 /**
- * Session records + bearer tokens (HSATs).
+ * Session records + bearer tokens (HSATs) — table `sessions` in
+ * data/cacophony.db (v0.6.0; sessions.json is imported on first open).
  *
  * spec §6.4.1: sessions start "pending" (sessionId and idCertSerial are
  * null); the actor-chosen session ID from the first ID-CSR is bound to the
@@ -29,28 +29,26 @@ interface StoredSession extends SessionRecord {
  * exchange (spec §6.7); the dev login route is an optional testing backdoor.
  */
 export class SessionStore {
-  private sessions = new Map<string, StoredSession>();
-  private path: string;
+  private readonly db: Store;
 
-  constructor(dataDir: string, private events: EventBus) {
-    this.path = join(dataDir, "sessions.json");
-    if (existsSync(this.path)) {
-      try {
-        const parsed = JSON.parse(readFileSync(this.path, "utf-8")) as StoredSession[];
-        for (const session of parsed) this.sessions.set(session.token, session);
-      } catch (error) {
-        console.error("[sessions] could not load sessions.json:", error);
-      }
-    }
+  constructor(db: Store, private events: EventBus) {
+    this.db = db;
   }
 
-  private persist(): void {
-    const tmp = `${this.path}.tmp`;
-    // mode 0600 already while the data is in the tmp file: HSATs live in
-    // here in the clear, so not even a brief world-readable window is fine.
-    writeFileSync(tmp, JSON.stringify(Array.from(this.sessions.values())), { mode: 0o600 });
-    renameSync(tmp, this.path);
-    chmodSync(this.path, 0o600);
+  private rowToSession(row: Record<string, unknown> | undefined): StoredSession | null {
+    if (row === undefined) return null;
+    return {
+      sessionId: (row["session_id"] as string | null) ?? null,
+      fid: String(row["fid"]),
+      token: String(row["token"]),
+      idCertSerial: (row["id_cert_serial"] as number | null) ?? null,
+      issuedAt: Number(row["issued_at"]),
+      lastSeenAt: Number(row["last_seen_at"]),
+      clientHint: (row["client_hint"] as string | null) ?? undefined,
+      initialIdCertIssued: Number(row["initial_issued"]) === 1,
+      currentCertSerial: (row["current_cert_serial"] as string | null) ?? null,
+      currentCertPem: (row["current_cert_pem"] as string | null) ?? null,
+    };
   }
 
   createSession(fid: string, clientHint?: string): { token: string; record: SessionRecord } {
@@ -71,17 +69,24 @@ export class SessionStore {
       currentCertSerial: null,
       currentCertPem: null,
     };
-    this.sessions.set(token, stored);
-    this.persist();
+    this.db
+      .prepare(
+        `INSERT INTO sessions (token, fid, session_id, id_cert_serial, current_cert_serial, current_cert_pem,
+          issued_at, last_seen_at, client_hint, initial_issued)
+         VALUES (?, ?, NULL, NULL, NULL, NULL, ?, ?, ?, 0)`,
+      )
+      .run(token, fid, now, now, stored.clientHint ?? null);
     this.events.publish({ kind: "session.created", fid, sessionId: "" });
     return { token, record: this.toRecord(stored) };
   }
 
   /** Resolve a bearer token to its session; touches lastSeenAt. */
   authenticate(token: string): { fid: string; session: StoredSession } | null {
-    const session = this.sessions.get(token);
+    const row = this.db.prepare("SELECT * FROM sessions WHERE token = ?").get(token);
+    const session = this.rowToSession(row);
     if (!session) return null;
-    session.lastSeenAt = Math.floor(Date.now() / 1000);
+    const now = Math.floor(Date.now() / 1000);
+    this.db.prepare("UPDATE sessions SET last_seen_at = ? WHERE token = ?").run(now, token);
     return { fid: session.fid, session };
   }
 
@@ -89,34 +94,46 @@ export class SessionStore {
    * Atomically consume the one-time initial ID-Cert allowance (beta.15 §4.2.1):
    * bind the actor-chosen session ID (from the ID-CSR uniqueIdentifier) and the
    * issued certificate to the record. Returns false if the allowance was
-   * already consumed.
+   * already consumed. Implemented as a guarded UPDATE so the check-and-set
+   * is one statement (initial_issued = 0) — a racing caller loses cleanly.
    */
   bindInitialCert(token: string, sessionId: string, serialHex: string, certPem: string): boolean {
-    const session = this.sessions.get(token);
-    if (!session || session.initialIdCertIssued) return false;
-    session.initialIdCertIssued = true;
-    session.sessionId = sessionId;
-    session.currentCertSerial = serialHex;
-    session.currentCertPem = certPem;
-    session.idCertSerial = Number(BigInt(`0x${serialHex}`));
-    this.persist();
-    this.events.publish({ kind: "session.idcert.bound", fid: session.fid, sessionId, serial: serialHex });
+    const result = this.db
+      .prepare(
+        `UPDATE sessions SET session_id = ?, id_cert_serial = ?, current_cert_serial = ?, current_cert_pem = ?,
+          initial_issued = 1
+         WHERE token = ? AND initial_issued = 0`,
+      )
+      .run(
+        sessionId,
+        Number(BigInt(`0x${serialHex}`)),
+        serialHex,
+        certPem,
+        token,
+      );
+    if (result.changes === 0) return false;
+    const session = this.rowToSession(this.db.prepare("SELECT * FROM sessions WHERE token = ?").get(token));
+    this.events.publish({
+      kind: "session.idcert.bound",
+      fid: session?.fid ?? "",
+      sessionId,
+      serial: serialHex,
+    });
     return true;
   }
 
   /** Replace the currently bound certificate of this session (same-key renewal, beta.15 §6.1.3). */
   rebindCert(token: string, serialHex: string, certPem: string): void {
-    const session = this.sessions.get(token);
-    if (!session) return;
-    session.currentCertSerial = serialHex;
-    session.currentCertPem = certPem;
-    session.idCertSerial = Number(BigInt(`0x${serialHex}`));
-    this.persist();
+    this.db
+      .prepare(
+        `UPDATE sessions SET current_cert_serial = ?, current_cert_pem = ?, id_cert_serial = ? WHERE token = ?`,
+      )
+      .run(serialHex, certPem, Number(BigInt(`0x${serialHex}`)), token);
   }
 
   /** Internal session view for renewal checks. */
   getInternal(token: string): { fid: string; sessionId: string | null; currentCertSerial: string | null; currentCertPem: string | null; initialIdCertIssued: boolean } | null {
-    const session = this.sessions.get(token);
+    const session = this.rowToSession(this.db.prepare("SELECT * FROM sessions WHERE token = ?").get(token));
     if (!session) return null;
     return {
       fid: session.fid,
@@ -128,35 +145,31 @@ export class SessionStore {
   }
 
   listSessions(fid: string): SessionRecord[] {
-    return Array.from(this.sessions.values())
-      .filter((session) => session.fid === fid)
-      .map((session) => this.toRecord(session));
+    const rows = this.db.prepare("SELECT * FROM sessions WHERE fid = ?").all(fid);
+    return (rows as Array<Record<string, unknown>>).map((row) => this.toRecord(this.rowToSession(row)!));
   }
 
   revokeCurrent(token: string): boolean {
-    const session = this.sessions.get(token);
+    const session = this.rowToSession(this.db.prepare("SELECT * FROM sessions WHERE token = ?").get(token));
     if (!session) return false;
-    this.sessions.delete(token);
-    this.persist();
+    const result = this.db.prepare("DELETE FROM sessions WHERE token = ?").run(token);
+    if (result.changes === 0) return false;
     this.events.publish({ kind: "session.revoked", fid: session.fid, sessionId: session.sessionId });
     return true;
   }
 
   revokeById(fid: string, sessionId: string): boolean {
-    for (const [token, session] of this.sessions.entries()) {
-      // Session IDs compare case-insensitively (spec §3.2).
-      if (
-        session.fid === fid &&
-        session.sessionId !== null &&
-        session.sessionId.toLowerCase() === sessionId.toLowerCase()
-      ) {
-        this.sessions.delete(token);
-        this.persist();
-        this.events.publish({ kind: "session.revoked", fid, sessionId });
-        return true;
-      }
-    }
-    return false;
+    // Session IDs compare case-insensitively (spec §3.2).
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM sessions WHERE fid = ? AND session_id IS NOT NULL AND LOWER(session_id) = LOWER(?)",
+      )
+      .all(fid, sessionId) as Array<Record<string, unknown>>;
+    const session = this.rowToSession(rows[0]);
+    if (!session) return false;
+    this.db.prepare("DELETE FROM sessions WHERE token = ?").run(session.token);
+    this.events.publish({ kind: "session.revoked", fid, sessionId });
+    return true;
   }
 
   private toRecord(session: StoredSession): SessionRecord {

@@ -22,6 +22,9 @@ import { WebSessionStore, LoginRateLimiter } from "./auth/websessions.js";
 import { ensureOidcKey } from "./oidc/keys.js";
 import { oidcProvider } from "./oidc/provider.js";
 import { SensitiveNonceStore, makeSensitiveValidator } from "./oidc/sensitive.js";
+import { UpstreamIdp } from "./oidc/upstream.js";
+import { Store } from "./storage/db.js";
+import { VERSION } from "./version.js";
 import { resolve } from "node:path";
 import { mkdirSync, chmodSync } from "node:fs";
 
@@ -34,14 +37,22 @@ async function main(): Promise<void> {
   chmodSync(dataDir, 0o700);
   const events = new EventBus();
 
+  // The metadata database (M2): users, web sessions, HSAT/FSAT sessions,
+  // device grants, sensitive nonces and RawR resources live in one SQLite
+  // file; the pre-0.6.0 per-store JSON files are imported on first open.
+  // Key material (identity.json, oidc_key.json) and blobs/ stay files.
+  const store = new Store(dataDir);
+
   const identity = await ensureServerIdentity(dataDir, config.server.domain);
-  const sessions = new SessionStore(dataDir, events);
-  const foreignSessions = new ForeignSessionStore(dataDir, events);
+  const sessions = new SessionStore(store, events);
+  const foreignSessions = new ForeignSessionStore(store, events);
   // Outbound s2s federation client (spec §5.2/§6.8/§9.6): fetches + verifies
   // foreign well-known discovery, server ID-Certs and actor ID-Certs, with
-  // §9.6 cache-window honoring. Host overrides + plain-http are dev knobs.
+  // §9.6 cache-window honoring. allow_plain_http / allow_loopback / host
+  // overrides are dev knobs — all default OFF.
   const federation = new FederationClient({
     allowPlainHttp: config.s2s.allow_plain_http,
+    allowLoopback: config.s2s.allow_loopback,
     timeoutMs: config.s2s.timeout_ms,
     hostOverrides: new Map(Object.entries(config.s2s.host_overrides)),
   });
@@ -54,26 +65,27 @@ async function main(): Promise<void> {
     { trial: string; expires: number; completions: Array<{ fid: string; serialNumber: number; signature: string }> }
   >();
   const rawr = new RawrStore(
+    store,
     dataDir,
     { quotaBytes: config.rawr.quota_bytes, maxRidChars: config.rawr.max_rid_chars },
     events,
   );
   // §6.10 input-constrained device flow: device grants (hashed device codes,
   // short-lived user codes, HSAT handed out once at the next poll).
-  const deviceGrants = new DeviceGrantStore(dataDir);
+  const deviceGrants = new DeviceGrantStore(store, config.auth.device_redeem_grace_s);
 
   // --- M1: embedded OIDC provider + accounts + browser sessions -----------
-  const users = new UserStore(dataDir);
+  const users = new UserStore(store);
   await bootstrapAdmin(
     users,
     config.auth.bootstrap_admin_username,
     config.auth.bootstrap_admin_password,
     config.server.domain,
   );
-  const webSessions = new WebSessionStore(dataDir, config.auth.web_session_ttl_s);
+  const webSessions = new WebSessionStore(store, config.auth.web_session_ttl_s);
   const limiter = new LoginRateLimiter(config.auth.login_rate_limit_max, config.auth.login_rate_limit_window_s);
   const oidcKey = await ensureOidcKey(dataDir);
-  const sensitiveNonces = new SensitiveNonceStore(dataDir, config.auth.challenge_ttl_s);
+  const sensitiveNonces = new SensitiveNonceStore(store, config.auth.challenge_ttl_s);
   const sensitive = {
     issueChallenge: (fid: string, hsat: string) => ({
       nonce: sensitiveNonces.issue(fid, hsat),
@@ -82,12 +94,23 @@ async function main(): Promise<void> {
     validate: makeSensitiveValidator(config, oidcKey, sensitiveNonces),
   };
 
+  // Upstream external IdP mode (M2): when configured, browser login is
+  // delegated to the third-party OP (confidential OIDC client) and the
+  // embedded password login is disabled.
+  let upstream: UpstreamIdp | null = null;
+  if (config.auth.upstream_idp) {
+    upstream = new UpstreamIdp(config, { users, webSessions, events });
+    console.log(
+      `[auth] upstream external IdP mode: issuer=${config.auth.upstream_idp.issuer} client_id=${config.auth.upstream_idp.client_id} provision=${config.auth.upstream_idp.provision}`,
+    );
+  }
+
   const app = new Hono({ strict: false });
 
   app.get("/", (c) =>
     c.json({
       name: "cacophony",
-      version: "0.5.1",
+      version: VERSION,
       well_known: "/.well-known/polyproto-core",
       core_api: `${config.server.public_base_url}/.p2/core/`,
       oidc_discovery: "/.well-known/openid-configuration",
@@ -95,8 +118,9 @@ async function main(): Promise<void> {
   );
 
   // The embedded OIDC provider: /.well-known/openid-configuration, /jwks.json,
-  // /authorize, /login, /authorize/consent, /token, /userinfo, /logout.
-  app.route("/", oidcProvider({ config, users, webSessions, sessions, events, key: oidcKey, limiter }));
+  // /authorize, /login, /authorize/consent, /token, /userinfo, /logout — and,
+  // in upstream-IdP mode, /callback/upstream (the OP-facing client route).
+  app.route("/", oidcProvider({ config, users, webSessions, sessions, events, key: oidcKey, limiter, upstream }));
 
   app.route("/", wellKnownRoute(config));
   app.route("/", coreRoute(config, identity, sessions, foreignSessions, federation, events, actorCerts, keyTrials, sensitive));
@@ -109,6 +133,20 @@ async function main(): Promise<void> {
   if (config.auth.dev_login) {
     console.warn("[auth] dev login is ENABLED (CACOPHONY_DEV_LOGIN) — never expose this to the internet");
     app.route("/", devLoginRoute(config, sessions));
+  }
+
+  // §6.10 device-grant sweeper on a timer (v0.6.0): an approved grant whose
+  // device never polls must not keep a raw HSAT on disk until unrelated
+  // /device/authorize traffic happens to run the piggyback sweep.
+  if (config.auth.device_sweep_interval_s > 0) {
+    const timer = setInterval(() => {
+      const dropped = deviceGrants.sweepExpired();
+      if (dropped > 0) {
+        console.log(`[device] periodic sweeper dropped ${dropped} expired grant(s)`);
+      }
+    }, config.auth.device_sweep_interval_s * 1000);
+    // Do not keep the process alive just for the sweeper.
+    timer.unref?.();
   }
 
   app.notFound((c) => c.json({ error: "not found" }, 404));

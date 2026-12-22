@@ -1,11 +1,11 @@
 {
   "name": "cacophony",
-  "version": "0.5.1",
-  "description": "An independent polyproto-core home server with built-in OIDC (WACF), RawR (content-addressed resources with ACLs) and the §6.10 device flow",
+  "version": "0.6.0",
+  "description": "An independent polyproto-core home server with built-in OIDC (WACF), RawR, SQLite metadata, s2s federation, the §6.10 device flow and upstream external IdP mode",
   "type": "module",
   "license": "MPL-2.0",
   "engines": {
-    "node": ">=22"
+    "node": ">=24"
   },
   "scripts": {
     "dev": "tsx src/index.ts",

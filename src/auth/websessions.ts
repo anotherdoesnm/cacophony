@@ -2,11 +2,14 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-import { existsSync, readFileSync, writeFileSync, renameSync, chmodSync } from "node:fs";
 import { randomBytes, createHash, timingSafeEqual } from "node:crypto";
-import { join } from "node:path";
+import type { Store } from "../storage/db.js";
 
 export const SESSION_COOKIE = "cacophony_web";
+
+function nowSec(): number {
+  return Math.floor(Date.now() / 1000);
+}
 
 interface StoredWebSession {
   /** Session id (cookie value). Opaque 32-byte random, base64url. */
@@ -24,69 +27,58 @@ interface StoredWebSession {
 /**
  * Server-side browser login sessions for the embedded OIDC provider:
  * HttpOnly cookie -> record, with auth_time, expiry and a session-bound CSRF
- * secret. Persists across restarts (data/web_sessions.json) so a server
- * restart does not silently log every browser out.
+ * secret. Persists across restarts (table web_sessions in cacophony.db, M2)
+ * so a server restart does not silently log every browser out.
  */
 export class WebSessionStore {
-  private sessions = new Map<string, StoredWebSession>();
-  private path: string;
+  private readonly db: Store;
 
-  constructor(dataDir: string, private ttlSeconds: number) {
-    this.path = join(dataDir, "web_sessions.json");
-    if (existsSync(this.path)) {
-      try {
-        const parsed = JSON.parse(readFileSync(this.path, "utf-8")) as StoredWebSession[];
-        const now = Math.floor(Date.now() / 1000);
-        for (const session of parsed) {
-          if (session.expiresAt > now) this.sessions.set(session.sid, session);
-        }
-      } catch (error) {
-        console.error("[websessions] could not load web_sessions.json:", error);
-      }
-    }
+  constructor(db: Store, private ttlSeconds: number) {
+    this.db = db;
+    // Logins from a previous boot that have since expired do not resurrect.
+    this.db.prepare("DELETE FROM web_sessions WHERE expires_at <= ?").run(nowSec());
   }
 
-  private persist(): void {
-    const tmp = `${this.path}.tmp`;
-    writeFileSync(tmp, JSON.stringify(Array.from(this.sessions.values())), { mode: 0o600 });
-    renameSync(tmp, this.path);
-    // Session ids live here: keep it private to the service user.
-    chmodSync(this.path, 0o600);
-  }
-
-  create(userId: string, fid: string): { sid: string; csrfSecret: string; expiresAt: number } {
+  create(userId: string, fid: string, options: { authTime?: number } = {}): { sid: string; csrfSecret: string; expiresAt: number } {
     const now = Math.floor(Date.now() / 1000);
     const sid = randomBytes(32).toString("base64url");
     const csrfSecret = randomBytes(32).toString("base64url");
+    // Upstream-IdP logins carry the upstream auth_time (max_age freshness is
+    // judged from the upstream authentication, not the local callback time).
+    const authTime = options.authTime !== undefined && options.authTime <= now + 60 ? options.authTime : now;
     const stored: StoredWebSession = {
       sid,
       userId,
       fid,
-      authTime: now,
+      authTime,
       createdAt: now,
       expiresAt: now + this.ttlSeconds,
       csrfSecret,
     };
-    this.sessions.set(sid, stored);
-    this.persist();
+    this.db
+      .prepare(
+        `INSERT INTO web_sessions (sid, user_id, fid, auth_time, created_at, expires_at, csrf_secret)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(sid, userId, fid, stored.authTime, stored.createdAt, stored.expiresAt, csrfSecret);
     return { sid, csrfSecret, expiresAt: stored.expiresAt };
   }
 
   /** Refresh auth_time after a forced interactive re-authentication (prompt=login). */
   touchAuthTime(sid: string): void {
-    const session = this.sessions.get(sid);
-    if (!session) return;
-    session.authTime = Math.floor(Date.now() / 1000);
-    this.persist();
+    this.db
+      .prepare("UPDATE web_sessions SET auth_time = ? WHERE sid = ?")
+      .run(Math.floor(Date.now() / 1000), sid);
   }
 
   get(sid: string | undefined): { userId: string; fid: string; authTime: number; expiresAt: number; csrfSecret: string } | null {
     if (!sid) return null;
-    const session = this.sessions.get(sid);
+    const session = this.rowToSession(
+      this.db.prepare("SELECT * FROM web_sessions WHERE sid = ?").get(sid),
+    );
     if (!session) return null;
     if (session.expiresAt <= Math.floor(Date.now() / 1000)) {
-      this.sessions.delete(sid);
-      this.persist();
+      this.db.prepare("DELETE FROM web_sessions WHERE sid = ?").run(sid);
       return null;
     }
     return {
@@ -100,14 +92,15 @@ export class WebSessionStore {
 
   destroy(sid: string | undefined): boolean {
     if (!sid) return false;
-    const deleted = this.sessions.delete(sid);
-    if (deleted) this.persist();
-    return deleted;
+    const result = this.db.prepare("DELETE FROM web_sessions WHERE sid = ?").run(sid);
+    return result.changes > 0;
   }
 
   /** Session-bound CSRF token. */
   csrfToken(sid: string): string {
-    const session = this.sessions.get(sid);
+    const session = this.rowToSession(
+      this.db.prepare("SELECT * FROM web_sessions WHERE sid = ?").get(sid),
+    );
     if (!session) return "";
     return createHash("sha256")
       .update(`csrf:${session.sid}:${session.csrfSecret}`)
@@ -118,12 +111,27 @@ export class WebSessionStore {
     // No session (or an expired one) -> no token to compare against: fail
     // closed. An empty presented token must never match anything either
     // (v0.3.1: two empty Buffers compared equal and returned true).
-    const session = this.sessions.get(sid);
+    const session = this.rowToSession(
+      this.db.prepare("SELECT * FROM web_sessions WHERE sid = ?").get(sid),
+    );
     if (!session || session.expiresAt <= Math.floor(Date.now() / 1000)) return false;
     if (typeof token !== "string" || token.length === 0) return false;
     const expected = Buffer.from(this.csrfToken(sid));
     const presented = Buffer.from(token);
     return expected.length === presented.length && timingSafeEqual(expected, presented);
+  }
+
+  private rowToSession(row: Record<string, unknown> | undefined): StoredWebSession | null {
+    if (row === undefined) return null;
+    return {
+      sid: String(row["sid"]),
+      userId: String(row["user_id"]),
+      fid: String(row["fid"]),
+      authTime: Number(row["auth_time"]),
+      createdAt: Number(row["created_at"]),
+      expiresAt: Number(row["expires_at"]),
+      csrfSecret: String(row["csrf_secret"]),
+    };
   }
 }
 

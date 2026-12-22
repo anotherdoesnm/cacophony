@@ -2,11 +2,10 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-import { readFileSync, writeFileSync, existsSync, renameSync, chmodSync } from "node:fs";
-import { join } from "node:path";
 import { randomBytes, createHash } from "node:crypto";
 import type { SessionRecord } from "../types.js";
 import type { EventBus } from "../events/bus.js";
+import type { Store } from "../storage/db.js";
 
 interface StoredForeignSession extends SessionRecord {
   fid: string;
@@ -18,35 +17,31 @@ interface StoredForeignSession extends SessionRecord {
  * Foreign server access tokens (FSATs) + foreign session records (spec §6.4,
  * §6.8): a foreign actor authenticates on this server by completing a key
  * trial against their (verified) home-server-issued ID-Cert; this server then
- * hands out an opaque FSAT identifying that session.
+ * hands out an opaque FSAT identifying that session. Table
+ * `foreign_sessions` in data/cacophony.db (v0.6.0).
  *
  * Only the SHA-256 hash of the token is persisted; the FSAT itself exists only
  * in the client's hands. Foreign sessions cannot issue ID-Certs here (that is
  * the home server's exclusive job) — the routes enforce that.
  */
 export class ForeignSessionStore {
-  private sessions = new Map<string, StoredForeignSession>();
-  private path: string;
+  private readonly db: Store;
 
-  constructor(dataDir: string, private events: EventBus) {
-    this.path = join(dataDir, "foreign_sessions.json");
-    if (existsSync(this.path)) {
-      try {
-        const parsed = JSON.parse(readFileSync(this.path, "utf-8")) as StoredForeignSession[];
-        for (const session of parsed) this.sessions.set(session.tokenHash, session);
-      } catch (error) {
-        console.error("[foreign-sessions] could not load foreign_sessions.json:", error);
-      }
-    }
+  constructor(db: Store, private events: EventBus) {
+    this.db = db;
   }
 
-  private persist(): void {
-    const tmp = `${this.path}.tmp`;
-    // 0600 while the hashes are still semi-sensitive (online brute force of a
-    // 32-byte token is hopeless, but no reason to hand out the table).
-    writeFileSync(tmp, JSON.stringify(Array.from(this.sessions.values())), { mode: 0o600 });
-    renameSync(tmp, this.path);
-    chmodSync(this.path, 0o600);
+  private rowToSession(row: Record<string, unknown> | undefined): StoredForeignSession | null {
+    if (row === undefined) return null;
+    return {
+      tokenHash: String(row["token_hash"]),
+      fid: String(row["fid"]),
+      sessionId: String(row["session_id"]),
+      idCertSerial: Number(row["id_cert_serial"]),
+      issuedAt: Number(row["issued_at"]),
+      lastSeenAt: Number(row["last_seen_at"]),
+      initialIdCertIssued: Number(row["initial_issued"]) === 1,
+    };
   }
 
   /**
@@ -61,13 +56,10 @@ export class ForeignSessionStore {
     const now = Math.floor(Date.now() / 1000);
     const token = randomBytes(32).toString("base64url");
     const tokenHash = createHash("sha256").update(token).digest("hex");
-    for (const [existingHash, existing] of this.sessions.entries()) {
-      // Session IDs compare case-insensitively (spec §3.2).
-      if (existing.fid === fid && existing.sessionId !== null &&
-          existing.sessionId.toLowerCase() === sessionId.toLowerCase()) {
-        this.sessions.delete(existingHash);
-      }
-    }
+    // Session IDs compare case-insensitively (spec §3.2).
+    this.db
+      .prepare("DELETE FROM foreign_sessions WHERE fid = ? AND LOWER(session_id) = LOWER(?)")
+      .run(fid, sessionId);
     const stored: StoredForeignSession = {
       tokenHash,
       fid,
@@ -79,8 +71,12 @@ export class ForeignSessionStore {
       lastSeenAt: now,
       initialIdCertIssued: true,
     };
-    this.sessions.set(tokenHash, stored);
-    this.persist();
+    this.db
+      .prepare(
+        `INSERT INTO foreign_sessions (token_hash, fid, session_id, id_cert_serial, issued_at, last_seen_at, initial_issued)
+         VALUES (?, ?, ?, ?, ?, ?, 1)`,
+      )
+      .run(tokenHash, fid, sessionId, stored.idCertSerial, now, now);
     this.events.publish({ kind: "session.created", fid, sessionId });
     return { token, record: this.toRecord(stored) };
   }
@@ -88,45 +84,45 @@ export class ForeignSessionStore {
   /** Resolve an FSAT to its session; touches lastSeenAt. */
   authenticate(token: string): { fid: string; session: StoredForeignSession } | null {
     const tokenHash = createHash("sha256").update(token).digest("hex");
-    const session = this.sessions.get(tokenHash);
+    const session = this.rowToSession(
+      this.db.prepare("SELECT * FROM foreign_sessions WHERE token_hash = ?").get(tokenHash),
+    );
     if (!session) return null;
-    session.lastSeenAt = Math.floor(Date.now() / 1000);
+    const now = Math.floor(Date.now() / 1000);
+    this.db.prepare("UPDATE foreign_sessions SET last_seen_at = ? WHERE token_hash = ?").run(now, tokenHash);
     return { fid: session.fid, session };
   }
 
   listSessions(fid: string): SessionRecord[] {
-    return Array.from(this.sessions.values())
-      .filter((session) => session.fid === fid)
-      .map((session) => this.toRecord(session));
+    const rows = this.db.prepare("SELECT * FROM foreign_sessions WHERE fid = ?").all(fid) as Array<Record<string, unknown>>;
+    return rows.map((row) => this.toRecord(this.rowToSession(row)!));
   }
 
   /** Revoke the session this FSAT identifies (DELETE /session). */
   revokeCurrent(token: string): boolean {
     const tokenHash = createHash("sha256").update(token).digest("hex");
-    const session = this.sessions.get(tokenHash);
+    const session = this.rowToSession(
+      this.db.prepare("SELECT * FROM foreign_sessions WHERE token_hash = ?").get(tokenHash),
+    );
     if (!session) return false;
-    this.sessions.delete(tokenHash);
-    this.persist();
+    this.db.prepare("DELETE FROM foreign_sessions WHERE token_hash = ?").run(tokenHash);
     this.events.publish({ kind: "session.revoked", fid: session.fid, sessionId: session.sessionId });
     return true;
   }
 
   /** Revoke a foreign session by (fid, sessionId) (DELETE /session/{sessionId}). */
   revokeById(fid: string, sessionId: string): boolean {
-    for (const [tokenHash, session] of this.sessions.entries()) {
-      // Session IDs compare case-insensitively (spec §3.2).
-      if (
-        session.fid === fid &&
-        session.sessionId !== null &&
-        session.sessionId.toLowerCase() === sessionId.toLowerCase()
-      ) {
-        this.sessions.delete(tokenHash);
-        this.persist();
-        this.events.publish({ kind: "session.revoked", fid, sessionId });
-        return true;
-      }
-    }
-    return false;
+    // Session IDs compare case-insensitively (spec §3.2).
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM foreign_sessions WHERE fid = ? AND LOWER(session_id) = LOWER(?)",
+      )
+      .all(fid, sessionId) as Array<Record<string, unknown>>;
+    const session = this.rowToSession(rows[0]);
+    if (!session) return false;
+    this.db.prepare("DELETE FROM foreign_sessions WHERE token_hash = ?").run(session.tokenHash);
+    this.events.publish({ kind: "session.revoked", fid, sessionId });
+    return true;
   }
 
   private toRecord(session: StoredForeignSession): SessionRecord {

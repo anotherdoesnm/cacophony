@@ -3,10 +3,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /**
- * End-to-end smoke + beta.16 conformance test: boots three servers on free
- * ports with fresh temp data dirs, then exercises the whole v0.4.0 slice:
+ * End-to-end smoke + beta.16 conformance test: boots four servers on free
+ * ports with fresh temp data dirs, then exercises the whole v0.6.0 slice:
  *
- *   MAIN INSTANCE, domain cacophony.test (real OIDC, dev login OFF):
+ *   MAIN INSTANCE, domain cacophony.test (real OIDC, dev login OFF,
+ *   device-grant sweeper timer at 1 s):
  *   well-known (§5.2) -> openid-configuration + jwks (embedded IdP) ->
  *   authorize PKCE S256 -> login (scrypt accounts, CSRF, rate limit) ->
  *   consent -> one-time code -> /token exchange (PKCE, code single-use,
@@ -15,6 +16,9 @@
  *   sensitive proofs (happy path, replay, foreign-session nonce, tampered
  *   signature, expired nonce, stale auth_time) -> same-key renewal (§9.1) ->
  *   key trial challenge strings (§4.6) -> RawR (§12.6) -> logout, revocation.
+ *   v0.6.0: pre-seeded users.json is IMPORTED into the SQLite metadata db on
+ *   first boot; the periodic device-grant sweeper drops expired grants
+ *   without any further traffic.
  *
  *   HOME-A INSTANCE (domain homea.test, CACOPHONY_DEV_LOGIN=1): the actor's
  *   home server for the M2 federation slice — mints an actor ID-Cert on
@@ -24,7 +28,14 @@
  *   foreign servers rejected (502/403), transparency registry (§4.6).
  *
  *   STUB SERVER: impersonates a foreign home server whose server ID-Cert DCs
- *   do not match its domain — must be rejected (§5.2 rule 5).
+ *   do not match its domain — must be rejected (§5.2 rule 5). Also used for
+ *   the v0.6.0 loopback-gate regression: without s2s.allow_loopback, a FID
+ *   with a literal loopback domain must never even reach the server.
+ *
+ *   UPSTREAM OP STUB + UPSTREAM INSTANCE (domain upstream.test, v0.6.0):
+ *   a tiny RS256 OIDC provider (discovery/jwks/authorize/token) plus a
+ *   cacophony instance configured as its confidential client — full
+ *   browser redirect login, ID-token verification, auto-provisioning.
  *
  * Run: npm run smoke
  */
@@ -37,10 +48,13 @@ import { mkdtempSync, rmSync, writeFileSync, readFileSync, statSync, existsSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as x509 from "@peculiar/x509";
-import { X509Certificate, createPublicKey, createHash, randomBytes, verify as verifySignature } from "node:crypto";
+import { X509Certificate, createPublicKey, createHash, randomBytes, verify as verifySignature, generateKeyPairSync, createSign } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { hashPassword } from "../src/auth/accounts.js";
 import { WebSessionStore } from "../src/auth/websessions.js";
 import { DeviceGrantStore } from "../src/routes/device.js";
+import { Store } from "../src/storage/db.js";
+import { FederationClient, S2sError } from "../src/s2s/federation.js";
 
 const OID_UID = "0.9.2342.19200300.100.1.1";
 const OID_CN = "2.5.4.3";
@@ -416,16 +430,25 @@ async function postToken(
 
 async function main(): Promise<void> {
   let stubServer: HttpServer | null = null;
+  let opServer: HttpServer | null = null;
   const dataDir = mkdtempSync(join(tmpdir(), "cacophony-smoke-"));
   const dataDir2 = mkdtempSync(join(tmpdir(), "cacophony-smoke2-"));
-  console.log(`\ncacophony smoke test v0.5.1 (data: ${dataDir}, home-a instance: ${dataDir2})\n`);
+  const dataDir3 = mkdtempSync(join(tmpdir(), "cacophony-smoke3-"));
+  console.log(`\ncacophony smoke test v0.6.0 (data: ${dataDir}, home-a: ${dataDir2}, upstream: ${dataDir3})\n`);
 
   // Ports first: the main instance's [s2s.host_overrides] must point at the
   // home-a instance and the stub server, so their ports need to be known
-  // before the config file is written.
-  const [port, port2, stubPort] = await Promise.all([freePort(), freePort(), freePort()]);
+  // before the config file is written. opPort is the upstream OP stub.
+  const [port, port2, stubPort, port3, opPort] = await Promise.all([
+    freePort(),
+    freePort(),
+    freePort(),
+    freePort(),
+    freePort(),
+  ]);
 
-  // Pre-seed accounts (users.json is the account store; login is scrypt-verified).
+  // Pre-seed accounts (the v0.6.0 JSON->SQLite migration test: this users.json
+  // is imported into cacophony.db on first boot and renamed to .imported).
   const now = Math.floor(Date.now() / 1000);
   writeFileSync(
     join(dataDir, "users.json"),
@@ -477,6 +500,12 @@ async function main(): Promise<void> {
       CACOPHONY_CONFIG: smokeToml,
       CACOPHONY_DATA: dataDir,
       CACOPHONY_PORT: String(port),
+      // v0.6.0: 1 s periodic device-grant sweeper + 2 s retention grace (see the
+      // sweeper test at the end — expired pending grants disappear with NO
+      // further traffic, but a poll racing just past expiry still gets
+      // expired_token inside the grace window).
+      CACOPHONY_DEVICE_SWEEP_INTERVAL_S: "1",
+      CACOPHONY_DEVICE_GRACE_S: "2",
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -502,14 +531,62 @@ async function main(): Promise<void> {
   child2.stdout!.setEncoding("utf8");
   child2.stderr!.setEncoding("utf8");
 
+  // v0.6.0 upstream external IdP mode: instance 3 runs as a confidential
+  // client toward the stub OP started later in this run.
+  const OP_BASE = `http://127.0.0.1:${opPort}`;
+  const UPSTREAM_CLIENT_ID = "cacophony-confidential";
+  const UPSTREAM_CLIENT_SECRET = "upstream-s3cret-9";
+  const child3Env = { ...child2Env };
+  const child3 = spawn("npx", ["tsx", "src/index.ts"], {
+    cwd: join(import.meta.dirname, ".."),
+    detached: true,
+    env: {
+      ...child3Env,
+      CACOPHONY_DATA: dataDir3,
+      CACOPHONY_PORT: String(port3),
+      CACOPHONY_DOMAIN: "upstream.test",
+      CACOPHONY_UPSTREAM_IDP_ISSUER: OP_BASE,
+      CACOPHONY_UPSTREAM_IDP_CLIENT_ID: UPSTREAM_CLIENT_ID,
+      CACOPHONY_UPSTREAM_IDP_CLIENT_SECRET: UPSTREAM_CLIENT_SECRET,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  child3.stdout!.setEncoding("utf8");
+  child3.stderr!.setEncoding("utf8");
+
   try {
-    const [mainPort, devPort] = await Promise.all([waitForServer(child), waitForServer(child2)]);
-    if (mainPort !== port || devPort !== port2) {
-      throw new Error(`port mismatch: main ${mainPort} != ${port} or dev ${devPort} != ${port2}`);
+    const [mainPort, devPort, upstreamPort] = await Promise.all([
+      waitForServer(child),
+      waitForServer(child2),
+      waitForServer(child3),
+    ]);
+    if (mainPort !== port || devPort !== port2 || upstreamPort !== port3) {
+      throw new Error(
+        `port mismatch: main ${mainPort} != ${port} or dev ${devPort} != ${port2} or upstream ${upstreamPort} != ${port3}`,
+      );
     }
     const base = `http://127.0.0.1:${port}`;
     const core = `${base}/.p2/core/v1`;
     const devBase = `http://127.0.0.1:${port2}`;
+    const upstreamBase = `http://127.0.0.1:${port3}`;
+
+    // --- v0.6.0: JSON -> SQLite migration (M2) ---------------------------------
+    // The pre-seeded users.json must have been imported on first boot, the db
+    // must carry both accounts and the file renamed out of the way.
+    check(
+      "legacy users.json imported + renamed to users.json.imported (M2 migration)",
+      existsSync(join(dataDir, "users.json.imported")) && !existsSync(join(dataDir, "users.json")),
+      "imported marker missing",
+    );
+    const dbPath = join(dataDir, "cacophony.db");
+    const smokeDb = new DatabaseSync(dbPath, { readOnly: true });
+    const migratedUsers = smokeDb.prepare("SELECT username FROM users ORDER BY username").all() as Array<{ username: string }>;
+    check(
+      "imported accounts are queryable in cacophony.db",
+      migratedUsers.map((u) => u.username).join(",") === "helena,malte",
+      JSON.stringify(migratedUsers),
+    );
+    smokeDb.close();
 
     // --- discovery (spec §5.2) + embedded IdP metadata ------------------------
     const wk = await fetch(`${base}/.well-known/polyproto-core`);
@@ -1863,6 +1940,42 @@ async function main(): Promise<void> {
       `status=${evilTrial.status} stubHits=${stubHits - stubBefore}`,
     );
 
+    // --- v0.6.0: s2s loopback dev gate (regression) --------------------------------
+    // Without [s2s] allow_loopback (default OFF), a FID with a literal loopback
+    // domain must not even reach the server: the client goes https:// to the
+    // loopback host and fails to connect — zero HTTP requests to the stub.
+    const loopbackBefore = stubHits;
+    let gateError: unknown = null;
+    const gatedClient = new FederationClient({ allowPlainHttp: false, allowLoopback: false, timeoutMs: 2000 });
+    try {
+      await gatedClient.getActorCerts(`eve@127.0.0.1:${stubPort}`);
+    } catch (error) {
+      gateError = error;
+    }
+    check(
+      "loopback FID without s2s.allow_loopback: unreachable, zero outbound requests (SSRF gate)",
+      gateError instanceof S2sError &&
+        gateError.kind === "unreachable" &&
+        stubHits === loopbackBefore,
+      `error=${String(gateError)} hits=${stubHits - loopbackBefore}`,
+    );
+    // With the explicit dev knob the loopback origin IS reachable over http
+    // (and then fails on content checks — the stub's cert DCs are wrong).
+    const loopbackAllowed = new FederationClient({ allowPlainHttp: false, allowLoopback: true, timeoutMs: 2000 });
+    let allowedError: unknown = null;
+    try {
+      await loopbackAllowed.getActorCerts(`eve@127.0.0.1:${stubPort}`);
+    } catch (error) {
+      allowedError = error;
+    }
+    check(
+      "loopback FID with s2s.allow_loopback=true: requests happen, DC mismatch still rejected",
+      allowedError instanceof S2sError &&
+        allowedError.kind === "invalid" &&
+        stubHits > loopbackBefore + 1,
+      `error=${String(allowedError)} hits=${stubHits - loopbackBefore}`,
+    );
+
     // --- M2: input-constrained device flow (spec §6.10) ------------------------
     const discoveryJson = await (await fetch(`${base}/.well-known/openid-configuration`)).json();
     check(
@@ -2144,57 +2257,263 @@ async function main(): Promise<void> {
     });
     check("dev login rejects foreign FIDs", foreignLogin.status === 403);
 
-    // Bootstrap admin on the dev instance.
-    const bootUsers = JSON.parse(readFileSync(join(dataDir2, "users.json"), "utf-8")) as {
-      users?: Array<{ username?: string; password?: { algo?: string; hash?: string } }>;
-    };
-    const boot = bootUsers.users?.[0];
+    // Bootstrap admin on the dev instance (v0.6.0: users live in cacophony.db).
+    const bootDb = new DatabaseSync(join(dataDir2, "cacophony.db"), { readOnly: true });
+    const bootRows = bootDb.prepare("SELECT username, password FROM users LIMIT 1").all() as Array<{
+      username: string;
+      password: string | null;
+    }>;
+    bootDb.close();
+    const boot = bootRows[0];
+    const bootPassword = boot?.password ? (JSON.parse(boot.password) as { algo?: string; hash?: string }) : null;
     check(
-      "bootstrap admin created on first boot (scrypt-hashed, not plaintext)",
+      "bootstrap admin created on first boot (scrypt-hashed in cacophony.db, not plaintext)",
       boot?.username === "bootstrapadmin" &&
-        boot?.password?.algo === "scrypt" &&
-        (boot?.password?.hash ?? "").length === 128 &&
-        boot?.password?.hash !== "bootstrap-pass-123",
+        bootPassword?.algo === "scrypt" &&
+        (bootPassword?.hash ?? "").length === 128 &&
+        bootPassword?.hash !== "bootstrap-pass-123",
       JSON.stringify(boot?.username),
     );
 
-    // --- on-disk state ---------------------------------------------------------------------------
-    const usersMode = statSync(join(dataDir, "users.json")).mode & 0o777;
-    check("users.json persisted with 0600 (password hashes)", usersMode === 0o600, String(usersMode.toString(8)));
-    check("web_sessions.json + sensitive_nonces.json persisted", existsSync(join(dataDir, "web_sessions.json")) && existsSync(join(dataDir, "sensitive_nonces.json")));
-    const nonceFile = JSON.parse(readFileSync(join(dataDir, "sensitive_nonces.json"), "utf-8")) as Array<{ nonce?: string; consumedAt?: number | null }>;
+    // --- v0.6.0: upstream external IdP mode (M2) -----------------------------------
+    // A tiny RS256 OP stub + the upstream instance (confidential client):
+    // /login redirects to the OP, the OP redirects back with a code, the code
+    // exchange + ID-token verification establish the browser session and
+    // auto-provision the account from (iss, sub) + preferred_username.
+    const { publicKey: opPublicKey, privateKey: opPrivateKey } = generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+    });
+    const opJwk = opPublicKey.export({ format: "jwk" }) as Record<string, string>;
+    const OP_KID = "smoke-op-rsa-1";
+    const opCodes = new Map<string, { nonce: string }>();
+    const b64url = (value: unknown): string => Buffer.from(JSON.stringify(value)).toString("base64url");
+    const opReady = new Promise<void>((resolveOp) => {
+      opServer = createHttpServer((req, res) => {
+        const url = new URL(req.url ?? "/", OP_BASE);
+        if (url.pathname === "/.well-known/openid-configuration") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              issuer: OP_BASE,
+              authorization_endpoint: `${OP_BASE}/op/authorize`,
+              token_endpoint: `${OP_BASE}/op/token`,
+              jwks_uri: `${OP_BASE}/jwks.json`,
+            }),
+          );
+          return;
+        }
+        if (url.pathname === "/jwks.json") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ keys: [{ ...opJwk, kid: OP_KID, use: "sig", alg: "RS256" }] }));
+          return;
+        }
+        if (url.pathname === "/op/authorize" && req.method === "GET") {
+          const state = url.searchParams.get("state") ?? "";
+          const redirect = url.searchParams.get("redirect_uri") ?? "";
+          const nonce = url.searchParams.get("nonce") ?? "";
+          // mangle_nonce: the issued ID token will carry the requested nonce,
+          // but the server-side record is corrupted — replay at verification.
+          const code = `op-code-${Math.random().toString(36).slice(2)}`;
+          opCodes.set(code, { nonce: url.searchParams.has("mangle_nonce") ? `${nonce}X` : nonce });
+          const target = new URL(redirect);
+          target.searchParams.set("code", code);
+          target.searchParams.set("state", state);
+          res.writeHead(302, { Location: target.toString() });
+          res.end();
+          return;
+        }
+        if (url.pathname === "/op/token" && req.method === "POST") {
+          let body = "";
+          req.on("data", (chunk: Buffer) => (body += chunk.toString()));
+          req.on("end", () => {
+            const form = new URLSearchParams(body);
+            // Confidential client: Basic auth with percent-encoded components.
+            const auth = req.headers["authorization"] ?? "";
+            const expected = `Basic ${Buffer.from(
+              `${encodeURIComponent(UPSTREAM_CLIENT_ID)}:${encodeURIComponent(UPSTREAM_CLIENT_SECRET)}`,
+            ).toString("base64")}`;
+            if (form.get("client_id") !== UPSTREAM_CLIENT_ID || auth !== expected) {
+              res.writeHead(401, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ error: "invalid_client" }));
+              return;
+            }
+            const code = form.get("code") ?? "";
+            const entry = opCodes.get(code);
+            opCodes.delete(code);
+            if (!entry) {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ error: "invalid_grant" }));
+              return;
+            }
+            const opNow = Math.floor(Date.now() / 1000);
+            const claims = {
+              iss: OP_BASE,
+              sub: "upstream-sub-42",
+              aud: UPSTREAM_CLIENT_ID,
+              exp: opNow + 300,
+              iat: opNow,
+              auth_time: opNow,
+              nonce: entry.nonce,
+              preferred_username: "upstreamelena",
+            };
+            const signingInput = `${b64url({ alg: "RS256", typ: "JWT", kid: OP_KID })}.${b64url(claims)}`;
+            const signature = createSign("sha256").update(signingInput).sign(opPrivateKey).toString("base64url");
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(
+              JSON.stringify({
+                access_token: "op-access-token",
+                token_type: "Bearer",
+                expires_in: 300,
+                id_token: `${signingInput}.${signature}`,
+              }),
+            );
+          });
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      opServer!.listen(opPort, "127.0.0.1", () => resolveOp());
+    });
+    await opReady;
+
+    // a) /login redirects to the upstream OP authorize endpoint with the
+    //    confidential client_id, PKCE S256, state and nonce.
+    const upLogin = await fetch(`${upstreamBase}/login?next=${encodeURIComponent("/device")}`, {
+      redirect: "manual",
+    });
+    const upAuthorizeUrl = upLogin.headers.get("location") ?? "";
+    const upAuthorize = new URL(upAuthorizeUrl);
     check(
-      "consumed sensitive nonces are stored server-side forever (spec §6.6.1)",
-      nonceFile.some((entry) => entry.nonce === nonceA && entry.consumedAt !== null),
-      `entries=${nonceFile.length}`,
+      "upstream mode: /login 302 to the OP authorize endpoint (PKCE S256, state, nonce)",
+      upLogin.status === 302 &&
+        upAuthorizeUrl.startsWith(`${OP_BASE}/op/authorize?`) &&
+        upAuthorize.searchParams.get("client_id") === UPSTREAM_CLIENT_ID &&
+        upAuthorize.searchParams.get("response_type") === "code" &&
+        upAuthorize.searchParams.get("code_challenge_method") === "S256" &&
+        (upAuthorize.searchParams.get("code_challenge") ?? "").length >= 43 &&
+        (upAuthorize.searchParams.get("state") ?? "").length > 0 &&
+        (upAuthorize.searchParams.get("nonce") ?? "").length > 0,
+      `status=${upLogin.status}`,
     );
 
-    // --- v0.3.1: on-disk file modes (HSATs/nonces/blobs in the clear) -----------------------------
-    const sessionsMode = statSync(join(dataDir, "sessions.json")).mode & 0o777;
-    check("sessions.json persisted with 0600 (HSATs in the clear)", sessionsMode === 0o600, String(sessionsMode.toString(8)));
-    const noncesMode = statSync(join(dataDir, "sensitive_nonces.json")).mode & 0o777;
-    check("sensitive_nonces.json persisted with 0600", noncesMode === 0o600, String(noncesMode.toString(8)));
-    check("device_grants.json persisted with 0600 (raw HSAT until handout)", existsSync(join(dataDir, "device_grants.json")) && (statSync(join(dataDir, "device_grants.json")).mode & 0o777) === 0o600);
-    const deviceGrantFile = JSON.parse(readFileSync(join(dataDir, "device_grants.json"), "utf-8")) as Array<{ deviceCodeHash?: string; hsat?: string | null; state?: string }>;
+    // b) The OP issues a code back to /callback/upstream; the exchange (Basic
+    //    auth + code_verifier) and RS256 ID-token verification establish the
+    //    browser session; the actor lands on /device with a valid session.
+    const upOpResponse = await fetch(upAuthorizeUrl, { redirect: "manual" });
+    const upCallbackUrl = upOpResponse.headers.get("location") ?? "";
+    check("upstream OP redirects back with code+state", upOpResponse.status === 302 && upCallbackUrl.includes("/callback/upstream?code="), upCallbackUrl.slice(0, 90));
+    const upCallback = await fetch(upCallbackUrl, { redirect: "manual" });
+    const upCookies = (upCallback.headers.getSetCookie?.() ?? []).map((cookie: string) => cookie.split(";")[0]!);
     check(
-      "no consumed/redeemed device grants are left on disk (single-use)",
-      deviceGrantFile.every((entry) => !(entry.state === "approved" && entry.hsat === null)),
-      `entries=${deviceGrantFile.length}`,
+      "callback/upstream verifies the RS256 ID token and establishes the web session (302 to next)",
+      upCallback.status === 302 &&
+        (upCallback.headers.get("location") ?? "").endsWith("/device") &&
+        upCookies.some((cookie) => cookie.startsWith("cacophony_web=")),
+      `status=${upCallback.status}`,
     );
+    const upDevice = await fetch(`${upstreamBase}/device`, {
+      headers: { Cookie: upCookies.join("; ") },
+    });
+    const upDeviceText = await upDevice.text();
+    check("upstream login session reaches the §6.10 verification page", upDevice.status === 200 && upDeviceText.includes("user_code"), `status=${upDevice.status}`);
+
+    // c) The embedded password login is disabled in upstream mode.
+    const upPasswordLogin = await fetch(`${upstreamBase}/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: "username=x&password=y",
+    });
+    check("upstream mode: POST /login (embedded password login) is rejected 400", upPasswordLogin.status === 400);
+
+    // d) Unknown state (CSRF/replay on the callback) is refused.
+    const upBogusState = await fetch(`${upstreamBase}/callback/upstream?code=xx&state=bogus`);
+    check("upstream callback with unknown state -> 400", upBogusState.status === 400);
+
+    // e) A nonce mismatch (replayed/forged ID token) is refused.
+    const upNonceLogin = await fetch(`${upstreamBase}/login?next=${encodeURIComponent("/device")}`, {
+      redirect: "manual",
+    });
+    const upNonceAuthorizeUrl = (upNonceLogin.headers.get("location") ?? "") + "&mangle_nonce=1";
+    const upNonceOp = await fetch(upNonceAuthorizeUrl, { redirect: "manual" });
+    const upNonceCallbackUrl = upNonceOp.headers.get("location") ?? "";
+    const upNonceCallback = await fetch(upNonceCallbackUrl, { redirect: "manual" });
+    check("upstream ID token with wrong nonce -> 400 (replay rejected)", upNonceCallback.status === 400, `status=${upNonceCallback.status}`);
+
+    // f) The account was auto-provisioned from (iss, sub) + preferred_username.
+    const upDb = new DatabaseSync(join(dataDir3, "cacophony.db"), { readOnly: true });
+    const upUsers = upDb
+      .prepare("SELECT username, password, upstream_iss, upstream_sub FROM users")
+      .all() as Array<{ username: string; password: string | null; upstream_iss: string | null; upstream_sub: string | null }>;
+    upDb.close();
+    const upUser = upUsers[0];
+    check(
+      "upstream login auto-provisions the account (preferred_username localpart, iss+sub binding, no password)",
+      upUser?.username === "upstreamelena" &&
+        upUser?.password === null &&
+        upUser?.upstream_iss === OP_BASE &&
+        upUser?.upstream_sub === "upstream-sub-42",
+      JSON.stringify(upUser ?? null),
+    );
+
+    // --- v0.6.0: periodic device-grant sweeper ---------------------------------------
+    // A pending grant that expires with NO further /device/authorize traffic
+    // must still disappear: the 1 s timer (CACOPHONY_DEVICE_SWEEP_INTERVAL_S=1)
+    // drops it once the 2 s retention grace (CACOPHONY_DEVICE_GRACE_S=2) passes,
+    // so a later poll answers invalid_grant, not expired_token.
+    const sweepAuthorize = await fetch(`${core}/device/authorize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ client_id: CLIENT_ID }),
+    });
+    const sweepGrant = (await sweepAuthorize.json()) as { device_code?: string; user_code?: string };
+    check("sweeper setup: device grant created", sweepAuthorize.status === 200 && typeof sweepGrant.device_code === "string");
+    await sleep(SMOKE_DEVICE_TTL * 1000 + 5500);
+    const sweepPoll = await fetch(`${core}/device/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ device_code: sweepGrant.device_code }),
+    });
+    const sweepPollJson = (await sweepPoll.json().catch(() => ({}))) as { error?: string };
+    check(
+      "periodic sweeper dropped the expired grant with no further traffic (invalid_grant, not expired_token)",
+      sweepPoll.status === 400 && sweepPollJson.error === "invalid_grant",
+      `status=${sweepPoll.status} error=${sweepPollJson.error}`,
+    );
+
+    // --- on-disk state (v0.6.0: one SQLite db, 0600) ---------------------------------
+    const dbMode = statSync(dbPath).mode & 0o777;
+    check("cacophony.db persisted with 0600", dbMode === 0o600, String(dbMode.toString(8)));
     const dataMode = statSync(dataDir).mode & 0o777;
     check("data dir is 0700", dataMode === 0o700, String(dataMode.toString(8)));
-    const resourcesMode = statSync(join(dataDir, "resources.json")).mode & 0o777;
-    check("resources.json persisted with 0600", resourcesMode === 0o600, String(resourcesMode.toString(8)));
+    const onDiskDb = new DatabaseSync(dbPath, { readOnly: true });
+    const nonceRows = onDiskDb
+      .prepare("SELECT nonce, consumed_at FROM sensitive_nonces")
+      .all() as Array<{ nonce: string; consumed_at: number | null }>;
+    check(
+      "consumed sensitive nonces are stored server-side forever (spec §6.6.1)",
+      nonceRows.some((entry) => entry.nonce === nonceA && entry.consumed_at !== null),
+      `entries=${nonceRows.length}`,
+    );
+    const grantRows = onDiskDb
+      .prepare("SELECT state, hsat FROM device_grants")
+      .all() as Array<{ state: string; hsat: string | null }>;
+    check(
+      "no consumed/redeemed device grants are left in the db (single-use)",
+      grantRows.every((entry) => !(entry.state === "approved" && entry.hsat === null)),
+      `entries=${grantRows.length}`,
+    );
+    onDiskDb.close();
     const blobsMode = statSync(join(dataDir, "blobs")).mode & 0o777;
     check("blobs dir is 0700", blobsMode === 0o700, String(blobsMode.toString(8)));
     const helloBlobPath = join(dataDir, "blobs", createHash("sha256").update("hello cacophony").digest("hex"));
     const blobMode = existsSync(helloBlobPath) ? statSync(helloBlobPath).mode & 0o777 : 0o644;
     check("blob files persisted with 0600", blobMode === 0o600, String(blobMode.toString(8)));
 
-    // --- v0.3.1: WebSessionStore.verifyCsrf fails closed (unit) ----------------------------------
+    // --- v0.3.1: WebSessionStore.verifyCsrf fails closed (unit, v0.6.0 db) -----------
     const unitWsDir = join(dataDir, "unit-ws");
     mkdirSync(unitWsDir, { recursive: true });
-    const wsUnit = new WebSessionStore(unitWsDir, 60);
+    const wsUnit = new WebSessionStore(new Store(unitWsDir), 60);
     const wsCreated = wsUnit.create("u-smoke-unit", "unit@cacophony.test");
     check(
       "WebSessionStore.verifyCsrf: empty token -> false, unknown sid -> false, valid token -> true",
@@ -2203,65 +2522,54 @@ async function main(): Promise<void> {
         wsUnit.verifyCsrf(wsCreated.sid, wsUnit.csrfToken(wsCreated.sid)),
     );
 
-    // --- v0.5.1: DeviceGrantStore.sweepExpired bounds raw HSATs on disk (unit) ------------------
+    // --- v0.5.1/v0.6.0: DeviceGrantStore.sweepExpired bounds raw HSATs (unit, db) ----
     // Approved-but-unredeemed grants keep their raw HSAT only until expiry +
     // grace (300 s); past that the sweeper force-drops them, so an abandoned
-    // device cannot leave a live HSAT in device_grants.json forever.
+    // device cannot leave a live HSAT in the db forever.
     const unitDevDir = join(dataDir, "unit-dev");
     mkdirSync(unitDevDir, { recursive: true });
+    const unitDevStore = new Store(unitDevDir);
+    const devUnit = new DeviceGrantStore(unitDevStore);
     const unitNow = Math.floor(Date.now() / 1000);
-    const mkGrant = (
-      hash: string,
-      state: "pending" | "approved" | "denied",
-      hsat: string | null,
-      ageSec: number,
-    ): Record<string, unknown> => ({
-      deviceCodeHash: hash,
-      userCode: "AAAAAAAA",
-      state,
-      userId: "u-smoke-unit",
-      fid: "helena@cacophony.test",
-      hsat,
-      session: null,
-      clientHint: "unit",
-      interval: 5,
-      nextPollAt: 0,
-      expiresAt: unitNow - ageSec,
-    });
-    writeFileSync(
-      join(unitDevDir, "device_grants.json"),
-      JSON.stringify([
-        mkGrant("aa-kept-in-grace", "approved", "RAW-HSAT-KEPT", 100), // 100 s past expiry: inside grace
-        mkGrant("bb-beyond-grace", "approved", "RAW-HSAT-DROPPED", 400), // 400 s past expiry: dropped
-        mkGrant("cc-expired-pending", "pending", null, 400), // plain expired: dropped
-        mkGrant("dd-still-live", "pending", null, -100), // unexpired: untouched
-      ]),
-      { mode: 0o600 },
+    // Seed the four scenarios directly in the table (state, expiry, HSAT).
+    const insertGrant = unitDevStore.prepare(
+      `INSERT INTO device_grants (device_code_hash, user_code, state, user_id, fid, hsat, session,
+        client_hint, interval, next_poll_at, expires_at)
+       VALUES (?, 'AAAAAAAA', ?, 'u', 'helena@cacophony.test', ?, NULL, 'unit', 5, 0, ?)`,
     );
-    const devUnit = new DeviceGrantStore(unitDevDir);
+    insertGrant.run("aa-kept-in-grace", "approved", "RAW-HSAT-KEPT", unitNow - 100); // inside grace
+    insertGrant.run("bb-beyond-grace", "approved", "RAW-HSAT-DROPPED", unitNow - 400); // past grace: dropped
+    insertGrant.run("cc-expired-pending", "pending", null, unitNow - 400); // plain expired: dropped
+    insertGrant.run("dd-still-live", "pending", null, unitNow + 100); // unexpired: untouched
     const swept = devUnit.sweepExpired();
-    const devUnitFile = readFileSync(join(unitDevDir, "device_grants.json"), "utf-8");
+    const remaining = unitDevStore
+      .prepare("SELECT device_code_hash, hsat FROM device_grants")
+      .all() as Array<{ device_code_hash: string; hsat: string | null }>;
     check(
       "DeviceGrantStore.sweepExpired: raw HSAT dropped past grace, kept inside it; expired pending dropped; live kept",
       swept === 2 &&
-        !devUnitFile.includes("RAW-HSAT-DROPPED") &&
-        devUnitFile.includes("RAW-HSAT-KEPT") &&
-        devUnitFile.includes("dd-still-live") &&
-        !devUnitFile.includes("cc-expired-pending"),
-      `swept=${swept}`,
+        remaining.length === 2 &&
+        remaining.some((row) => row.device_code_hash === "aa-kept-in-grace" && row.hsat === "RAW-HSAT-KEPT") &&
+        remaining.some((row) => row.device_code_hash === "dd-still-live"),
+      `swept=${swept} remaining=${JSON.stringify(remaining)}`,
     );
 
     console.log(`\nresult: ${passed} passed, ${failed} failed\n`);
     killTree(child);
     killTree(child2);
+    killTree(child3);
     (stubServer as HttpServer | null)?.close();
+    (opServer as HttpServer | null)?.close();
     process.exit(failed > 0 ? 1 : 0);
   } finally {
     killTree(child);
     killTree(child2);
+    killTree(child3);
     (stubServer as HttpServer | null)?.close();
+    (opServer as HttpServer | null)?.close();
     rmSync(dataDir, { recursive: true, force: true });
     rmSync(dataDir2, { recursive: true, force: true });
+    rmSync(dataDir3, { recursive: true, force: true });
   }
 }
 

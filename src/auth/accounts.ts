@@ -2,10 +2,9 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-import { existsSync, readFileSync, writeFileSync, renameSync, chmodSync } from "node:fs";
 import { randomBytes, randomUUID, timingSafeEqual, scrypt as scryptCallback } from "node:crypto";
-import { join } from "node:path";
 import { promisify } from "node:util";
+import type { Store } from "../storage/db.js";
 
 const scrypt = promisify(scryptCallback) as (
   password: string | Buffer,
@@ -38,15 +37,15 @@ export interface UserRecord {
   /** FID localpart; lowercased. The FID is `<username>@<domain>`. */
   username: string;
   displayName?: string;
-  password: PasswordRecord;
+  /** Null for upstream-IdP-provisioned accounts (no local password). */
+  password: PasswordRecord | null;
   createdAt: number;
   /** Granted scopes per client_id (consent memory). */
   grants: Record<string, string[]>;
-}
-
-interface UserStoreFile {
-  version: 1;
-  users: UserRecord[];
+  /** Upstream external IdP binding (iss + sub) when the account was
+   * provisioned/bound by the upstream-IdP login (M2). */
+  upstreamIss?: string;
+  upstreamSub?: string;
 }
 
 export class AuthenticationError extends Error {
@@ -86,54 +85,73 @@ async function verifyPassword(password: string, record: PasswordRecord): Promise
 }
 
 /**
- * Local account store: data/users.json.
+ * Local account store (v0.6.0: table `users` in data/cacophony.db; a
+ * pre-0.6.0 users.json is imported automatically on first open).
  *
  * polyproto-core §6.2 makes SCIM the canonical account lifecycle; until SCIM
- * lands (M2), cacophony keeps accounts in a local JSON store with a bootstrap
+ * lands (M2), cacophony keeps accounts in a local store with a bootstrap
  * admin and interactive login. `sub` in OIDC tokens is the FID for now — the
  * stable internal `id` takes over when SCIM identity mapping arrives.
+ * Upstream-IdP accounts carry (upstream_iss, upstream_sub) instead of a
+ * password — the binding SCIM's externalId (`percent(iss)|percent(sub)`,
+ * §6.2.1) formalizes.
  */
 export class UserStore {
-  private users: UserRecord[] = [];
-  private path: string;
+  private readonly db: Store;
 
-  constructor(dataDir: string) {
-    this.path = join(dataDir, "users.json");
-    if (existsSync(this.path)) {
-      try {
-        const parsed = JSON.parse(readFileSync(this.path, "utf-8")) as UserStoreFile;
-        this.users = Array.isArray(parsed.users) ? parsed.users : [];
-      } catch (error) {
-        console.error("[accounts] could not load users.json:", error);
-      }
-    }
+  constructor(db: Store) {
+    this.db = db;
   }
 
-  private persist(): void {
-    const tmp = `${this.path}.tmp`;
-    writeFileSync(tmp, JSON.stringify({ version: 1, users: this.users }, null, 2), { mode: 0o600 });
-    renameSync(tmp, this.path);
-    // Password hashes live here: keep it private to the service user.
-    chmodSync(this.path, 0o600);
+  private rowToUser(row: Record<string, unknown> | undefined): UserRecord | undefined {
+    if (row === undefined) return undefined;
+    const password = row["password"] as string | null;
+    const parsedPassword = password !== null ? (JSON.parse(password) as PasswordRecord) : null;
+    const user: UserRecord = {
+      id: String(row["id"]),
+      username: String(row["username"]),
+      password: parsedPassword,
+      createdAt: Number(row["created_at"]),
+      grants: JSON.parse(String(row["grants"] ?? "{}")) as Record<string, string[]>,
+    };
+    const displayName = row["display_name"] as string | null;
+    if (displayName !== null) user.displayName = displayName;
+    const iss = row["upstream_iss"] as string | null;
+    const sub = row["upstream_sub"] as string | null;
+    if (iss !== null && sub !== null) {
+      user.upstreamIss = iss;
+      user.upstreamSub = sub;
+    }
+    return user;
   }
 
   get isEmpty(): boolean {
-    return this.users.length === 0;
+    return this.db.prepare("SELECT id FROM users LIMIT 1").get() === undefined;
   }
 
   findByUsername(username: string): UserRecord | undefined {
-    return this.users.find((user) => user.username === username.toLowerCase());
+    return this.rowToUser(
+      this.db.prepare("SELECT * FROM users WHERE username = ?").get(username.toLowerCase()),
+    );
   }
 
   findById(id: string): UserRecord | undefined {
-    return this.users.find((user) => user.id === id);
+    return this.rowToUser(this.db.prepare("SELECT * FROM users WHERE id = ?").get(id));
+  }
+
+  /** Account bound to an upstream IdP identity (iss + sub), or undefined. */
+  findByUpstream(iss: string, sub: string): UserRecord | undefined {
+    return this.rowToUser(
+      this.db.prepare("SELECT * FROM users WHERE upstream_iss = ? AND upstream_sub = ?").get(iss, sub),
+    );
   }
 
   /** Verify username+password. Returns the user record or null. */
   async login(username: string, password: string): Promise<UserRecord | null> {
     const user = this.findByUsername(username);
-    if (!user) {
-      // Burn comparable time so missing users are not distinguishable by timing.
+    if (!user || user.password === null) {
+      // Burn comparable time so missing / password-less accounts are not
+      // distinguishable by timing.
       await verifyPassword(password, DECOY_PASSWORD);
       return null;
     }
@@ -163,9 +181,58 @@ export class UserStore {
       grants: {},
       ...(options.displayName ? { displayName: options.displayName } : {}),
     };
-    this.users.push(record);
-    this.persist();
+    this.insertUser(record);
     return record;
+  }
+
+  /** Provision an account for an upstream external IdP identity — no local
+   * password: the upstream OP is the authentication authority. The username
+   * must be free; binding never steals an existing account. */
+  createUpstreamUser(
+    username: string,
+    upstreamIss: string,
+    upstreamSub: string,
+    options: { displayName?: string } = {},
+  ): UserRecord {
+    const normalized = username.toLowerCase();
+    if (!USERNAME_PATTERN.test(normalized)) {
+      throw new AuthenticationError(
+        `username must match ${USERNAME_PATTERN.source} (FID localpart rules, spec §3.1)`,
+      );
+    }
+    if (this.findByUsername(normalized)) {
+      throw new AuthenticationError("username is already taken");
+    }
+    const record: UserRecord = {
+      id: randomUUID(),
+      username: normalized,
+      password: null,
+      createdAt: Math.floor(Date.now() / 1000),
+      grants: {},
+      upstreamIss,
+      upstreamSub,
+      ...(options.displayName ? { displayName: options.displayName } : {}),
+    };
+    this.insertUser(record);
+    return record;
+  }
+
+  private insertUser(record: UserRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO users (id, username, display_name, password, created_at, grants, upstream_iss, upstream_sub)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        record.id,
+        record.username,
+        record.displayName ?? null,
+        record.password !== null ? JSON.stringify(record.password) : null,
+        record.createdAt,
+        JSON.stringify(record.grants),
+        record.upstreamIss ?? null,
+        record.upstreamSub ?? null,
+      );
   }
 
   fid(user: UserRecord, domain: string): string {
@@ -174,7 +241,9 @@ export class UserStore {
 
   rememberGrant(user: UserRecord, clientId: string, scopes: string[]): void {
     user.grants[clientId] = scopes.slice();
-    this.persist();
+    this.db
+      .prepare("UPDATE users SET grants = ? WHERE id = ?")
+      .run(JSON.stringify(user.grants), user.id);
   }
 
   hasGrant(user: UserRecord, clientId: string, scopes: string[]): boolean {
@@ -214,7 +283,7 @@ export async function bootstrapAdmin(
   }
   await store.createUser(username, password);
   console.log(
-    `[accounts] bootstrapped admin ${username.toLowerCase()}@${domain} (data/users.json, scrypt-hashed)`,
+    `[accounts] bootstrapped admin ${username.toLowerCase()}@${domain} (table users, scrypt-hashed)`,
   );
   return true;
 }

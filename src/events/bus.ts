@@ -23,6 +23,8 @@ export type CacophonyEvent =
   | { kind: "auth.login.succeeded"; fid: string }
   | { kind: "auth.login.failed"; fid: string }
   | { kind: "auth.logout"; fid: string }
+  | { kind: "auth.upstream.redirect"; fid: string }
+  | { kind: "auth.upstream.provisioned"; fid: string }
   | { kind: "oidc.code.exchanged"; fid: string; clientId: string }
   | { kind: "device.grant.requested"; clientId: string }
   | { kind: "device.grant.approved"; fid: string }

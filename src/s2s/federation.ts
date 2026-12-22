@@ -9,6 +9,7 @@ import type { CacheableIDCert } from "../types.js";
 import { parseFid } from "../types.js";
 import { parseActorDn } from "../idcert/dn.js";
 import { serialDecimal } from "../idcert/ca.js";
+import { VERSION } from "../version.js";
 
 /**
  * Outbound server-to-server federation client (spec §5.2, §6.8, §9.6/§9.7.1).
@@ -29,6 +30,10 @@ import { serialDecimal } from "../idcert/ca.js";
  *
  * Dev/testing knobs (off by default, see [s2s] in cacophony.toml):
  *   - allow_plain_http: permit http:// origins for outbound federation.
+ *   - allow_loopback: permit literal loopback targets (plain http). Both are
+ *     dev-only: on a public instance a FID with a loopback domain is an SSRF
+ *     vector toward the server's own host — v0.6.0 defaults this to OFF
+ *     (previously loopback was always allowed).
  *   - host_overrides: domain -> base URL map, e.g.
  *       [s2s.host_overrides]
  *       "homea.test" = "http://127.0.0.1:8478"
@@ -48,6 +53,8 @@ export class S2sError extends Error {
 
 export interface S2sOptions {
   allowPlainHttp: boolean;
+  /** Loopback domains over plain http — dev/test only, default OFF (v0.6.0). */
+  allowLoopback: boolean;
   hostOverrides: Map<string, string>;
   timeoutMs: number;
 }
@@ -153,6 +160,7 @@ export class FederationClient {
   constructor(options: Partial<S2sOptions> = {}) {
     this.options = {
       allowPlainHttp: options.allowPlainHttp ?? false,
+      allowLoopback: options.allowLoopback ?? false,
       hostOverrides: options.hostOverrides ?? new Map(),
       timeoutMs: options.timeoutMs ?? 8000,
     };
@@ -169,10 +177,11 @@ export class FederationClient {
   private originFor(domain: string, port?: string): string {
     const override = this.options.hostOverrides.get(domain);
     if (override) return override.replace(/\/+$/, "");
-    // Loopback hosts get plain http without setting allow_plain_http — there
-    // is no meaningful TLS identity to protect on 127.0.0.1 anyway. Everything
+    // Loopback hosts get plain http ONLY with the explicit dev knob
+    // (s2s.allow_loopback, default OFF since v0.6.0) — otherwise a FID with
+    // a literal loopback domain would SSRF the server's own host. Everything
     // else is https unless explicitly opted into plain http for testing.
-    const plain = this.options.allowPlainHttp || isLoopbackHost(domain);
+    const plain = this.options.allowPlainHttp || (this.options.allowLoopback && isLoopbackHost(domain));
     const scheme = plain ? "http" : "https";
     return `${scheme}://${domain}${port ? `:${port}` : ""}`;
   }
@@ -181,7 +190,7 @@ export class FederationClient {
     let response: Response;
     try {
       response = await fetch(url, {
-        headers: { Accept: "application/json", "User-Agent": "cacophony-s2s/0.5.1" },
+        headers: { Accept: "application/json", "User-Agent": `cacophony-s2s/${VERSION}` },
         signal: AbortSignal.timeout(this.options.timeoutMs),
         redirect: "error",
       });
