@@ -63,7 +63,7 @@ Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 | --- | --- | --- |
 | §6.1 sentient actors authenticate via OIDC Authorization Code Flow + PKCE | **yes** | `/authorize`, `/login`, `/authorize/consent`, `/token`. Public clients only (`token_endpoint_auth_methods_supported: ["none"]`); PKCE **S256 only** — plain rejected (§6.7's explicit rule). |
 | §6.1 the WACF: authorization code exchanges initiated by the home server; client software receives an HSAT, not OIDC tokens | **yes*** | *Documented deviation: the IdP is embedded in cacophony (one process), so the "witnessing" happens at cacophony's own token endpoint — the HSAT is minted only inside `POST /token` after a successful PKCE code exchange, and the pending session record (§6.4.1) is committed before the response. Upstream external-IdP mode (home server as confidential OIDC client toward a third-party OP) is M2. The one spec-permitted place where client software handles an ID token directly — the sensitive-action proof (§6.1 tip) — works exactly as written. |
-| §6.2 SCIM provisioning; §6.2.1 externalId = `percent(iss)|percent(sub)` | **partial** | No SCIM endpoints yet (M2); accounts live in `data/users.json` (scrypt, 0600, bootstrap admin). The internal immutable account id exists precisely to become the SCIM/`sub` anchor. |
+| §6.2 SCIM provisioning; §6.2.1 externalId = `percent(iss)|percent(sub)` | **partial** | No SCIM endpoints yet (M2); accounts live in `data/users.json` (scrypt, 0600, bootstrap admin). The internal immutable account id exists precisely to become the SCIM/`sub` anchor. **Requirement status:** the beta.16 prose still mandates SCIM 2.0 in the service-provider role for home servers (checked 2026-12-22), but demoting it to optional is proposed in [polyproto-dot-org#235](https://codeberg.org/polyphony/polyproto-dot-org/issues/235) (ava, 2026-09-24: "keep SCIM defined for entities that want it, but not make it a MUST criteria"; PURR/Stage A, open — unmerged). Cacophony's embedded-IdP provisioning follows that direction; the deviation from today's prose MUST stays flagged here until the spec moves. |
 | §6.3 OIDC scopes `p2:core:fid:manage[:persist]` | **no** [M2] | No FID self-service yet; localpart changes arrive with SCIM. |
 | §6.4 HSATs are opaque tokens issued by the home server | **yes** | 32-byte base64url randoms; one active token per session. |
 | §6.4.1 session record fields; pending until initial ID-Cert; committed before token delivery; rejected ID-CSRs don't consume the allowance; revocation synchronous | **yes** | Same wire keys as the beta.13 OpenAPI models; camelCase; `sessionId`/`idCertSerial` null while pending (prose-accurate). |
@@ -133,7 +133,10 @@ Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 7. Embedded IdP vs §6.1's separate-IdP deployment: see the M1 table row —
    the client-facing contract is preserved; upstream-external-IdP mode is M2.
 8. `sub` = FID for now (mutable localpart) — switches to the stable internal
-   account id when SCIM identity mapping (§6.2.1) lands.
+   account id when SCIM identity mapping (§6.2.1) lands. If
+   [polyproto-dot-org#235](https://codeberg.org/polyphony/polyproto-dot-org/issues/235)
+   lands instead and SCIM ends up optional, the internal id remains the
+   migration anchor either way.
 9. Every code exchange (including a sensitive-action flow's own token
    exchange) mints a new HSAT with a fresh initial allowance — §6.7 "a new
    witnessed login establishes a new HSAT-bound session", taken literally.

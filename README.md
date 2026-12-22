@@ -49,7 +49,8 @@ still beta.13-era). The full requirement-by-requirement audit lives in
 | Sessions | Key trials: `GET /session/auth` issues JCS challenge strings (§4.6), transparency registry `GET /keytrial/{fid}` | ✓ |
 | Sessions | `POST /session/auth` completion for foreign actors | ✗ (501 until outbound s2s, M2) |
 | Sessions | **Dev login** `POST /.p2/dev/login` | ✓ behind `CACOPHONY_DEV_LOGIN=1`, **off by default (404)** |
-| Sessions | SCIM provisioning, device grant, bots, upstream external IdP mode | ✗ (M2/M3) |
+| Sessions | SCIM provisioning — prose beta.16 still says MUST, but demotion to optional is proposed ([polyproto-dot-org#235](https://codeberg.org/polyphony/polyproto-dot-org/issues/235), Stage A, unmerged); embedded-IdP accounts until the spec moves | ✗ [M2] |
+| Sessions | Device grant, bots, upstream external IdP mode | ✗ (M2/M3) |
 | RawR | `POST /resource/{rid}` — upload, client-chosen RID (charLimit configurable, 414 `RID_TOO_LONG`), required Content-Length (411), quota (413 `TOO_LARGE` + `remainingStorageBytes`), dedup by sha-256, `UPLOAD_FORBIDDEN` for foreign FIDs | ✓ |
 | RawR | `GET /resource/{rid}` — anonymous read of public resources; ambiguous 404 for private (read/info/upload-to-foreign-RID/delete all leak nothing) | ✓ |
 | RawR | `PUT /resource/{rid}` (ACL modify), `DELETE`, `GET /resource/{rid}/info/`, `GET /resource/resources`, `GET /resource/usage` | ✓ |
@@ -172,9 +173,11 @@ other.
 ## Roadmap
 
 - **M2**: outbound s2s cert fetching + `POST /session/auth` completion,
-  SCIM provisioning (externalId = `iss|sub` mapping), device authorization
-  grant, SQLite metadata, upstream external IdP mode (confidential client
-  toward a third-party OP).
+  SCIM provisioning (externalId = `iss|sub` mapping) — kept on the roadmap,
+  but per [polyproto-dot-org#235](https://codeberg.org/polyphony/polyproto-dot-org/issues/235)
+  SCIM may end up optional-for-whoever-wants-it rather than MUST; watch that
+  issue. Then: device authorization grant, SQLite metadata, upstream
+  external IdP mode (confidential client toward a third-party OP).
 - **M3**: gateway events over the event-bus seam (spec §10 opcodes; MQTT
   upstream proposal pending — see polyphony discussions), RawR redirects
   (308), previews, export/import (§12.7), migration redirects.
@@ -196,7 +199,10 @@ other.
 - **`sub` is the FID.** With no SCIM yet, ID-token `sub` = `user@domain`
   (mutable localpart!). §6.2.1's stable mapping (`iss|sub`, SCIM externalId)
   replaces it once SCIM lands; the internal immutable account id already
-  exists in `users.json` for that switch-over.
+  exists in `users.json` for that switch-over. Whether SCIM stays a MUST at
+  all is an open spec question
+  ([polyproto-dot-org#235](https://codeberg.org/polyphony/polyproto-dot-org/issues/235)) —
+  either way that internal id is the migration anchor.
 - **Every code exchange mints a new HSAT**, including the token exchange a
   sensitive-action flow performs to obtain its ID token. That matches the
   spec's "a new witnessed login establishes a new HSAT-bound session" (§6.7)
