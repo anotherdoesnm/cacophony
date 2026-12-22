@@ -23,7 +23,11 @@ export type CacophonyEvent =
   | { kind: "auth.login.succeeded"; fid: string }
   | { kind: "auth.login.failed"; fid: string }
   | { kind: "auth.logout"; fid: string }
-  | { kind: "oidc.code.exchanged"; fid: string; clientId: string };
+  | { kind: "oidc.code.exchanged"; fid: string; clientId: string }
+  | { kind: "device.grant.requested"; clientId: string }
+  | { kind: "device.grant.approved"; fid: string }
+  | { kind: "device.grant.denied"; fid: string }
+  | { kind: "device.token.issued"; fid: string; clientId: string };
 
 type Listener = (event: CacophonyEvent) => void;
 

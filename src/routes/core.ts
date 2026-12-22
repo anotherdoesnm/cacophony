@@ -114,6 +114,8 @@ export interface SensitiveGate {
  *                                         verify their ID-Cert chain from the
  *                                         foreign home server (outbound s2s,
  *                                         §6.8 steps 8-10) and mint an FSAT
+ *   POST /device/authorize, /device/token — input-constrained device flow
+ *                                         (§6.10, see src/routes/device.ts)
  *   GET  /keytrial/:fid                 — transparency registry of completed trials (§4.6)
  *   GET  /sessions                      — session records of the authenticated actor
  *   DELETE /session                     — revoke the current session
@@ -145,6 +147,8 @@ export function coreRoute(
           "/idcert/actor/{fid}",
           "/session/auth",
           "/keytrial/{fid}",
+          "/device/authorize",
+          "/device/token",
           "/session",
           "/sessions",
           "/session/{sessionId}",

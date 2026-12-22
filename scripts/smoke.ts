@@ -54,6 +54,8 @@ const SMOKE_MAX_AUTH_AGE = 6;
 const SMOKE_CHALLENGE_TTL = 2;
 const SMOKE_CODE_TTL = 1;
 const SMOKE_RATE_LIMIT = 3;
+const SMOKE_DEVICE_TTL = 8;
+const SMOKE_DEVICE_INTERVAL = 1;
 /** Key-trial challenge TTL (§4.6 expires) — short so expiry is testable. */
 const SMOKE_KEYTRIAL_TTL = 3;
 /** Domain of the actor's HOME server instance in the s2s tests. */
@@ -415,7 +417,7 @@ async function main(): Promise<void> {
   let stubServer: HttpServer | null = null;
   const dataDir = mkdtempSync(join(tmpdir(), "cacophony-smoke-"));
   const dataDir2 = mkdtempSync(join(tmpdir(), "cacophony-smoke2-"));
-  console.log(`\ncacophony smoke test v0.4.0 (data: ${dataDir}, home-a instance: ${dataDir2})\n`);
+  console.log(`\ncacophony smoke test v0.5.0 (data: ${dataDir}, home-a instance: ${dataDir2})\n`);
 
   // Ports first: the main instance's [s2s.host_overrides] must point at the
   // home-a instance and the stub server, so their ports need to be known
@@ -448,6 +450,8 @@ async function main(): Promise<void> {
       `challenge_ttl_s = ${SMOKE_CHALLENGE_TTL}`,
       `max_auth_age_s = ${SMOKE_MAX_AUTH_AGE}`,
       `keytrial_ttl_s = ${SMOKE_KEYTRIAL_TTL}`,
+      `device_user_code_ttl_s = ${SMOKE_DEVICE_TTL}`,
+      `device_poll_interval_s = ${SMOKE_DEVICE_INTERVAL}`,
       ``,
       `[oidc]`,
       `code_ttl_s = ${SMOKE_CODE_TTL}`,
@@ -1794,6 +1798,190 @@ async function main(): Promise<void> {
       `status=${evilTrial.status}`,
     );
 
+    // --- M2: input-constrained device flow (spec §6.10) ------------------------
+    const discoveryJson = await (await fetch(`${base}/.well-known/openid-configuration`)).json();
+    check(
+      "OIDC discovery advertises device_authorization_endpoint (§6.10)",
+      String(discoveryJson["device_authorization_endpoint"]).endsWith("/.p2/core/v1/device/authorize"),
+      String(discoveryJson["device_authorization_endpoint"]),
+    );
+    check(
+      "capabilities list includes /device/authorize + /device/token",
+      (coreCaps!.capabilities ?? []).includes("/device/authorize") &&
+        (coreCaps!.capabilities ?? []).includes("/device/token"),
+      (coreCaps!.capabilities ?? []).join(","),
+    );
+
+    const badDeviceClient = await fetch(`${core}/device/authorize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ client_id: "no-such-client" }),
+    });
+    check("device/authorize with unknown client_id -> 401 invalid_client", badDeviceClient.status === 401, `status=${badDeviceClient.status}`);
+
+    // Happy path: authorize -> poll pending -> approve as helena -> poll -> HSAT
+    // -> the device continues with the §6.7 ID-Cert flow.
+    const deviceStart = await fetch(`${core}/device/authorize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ client_id: CLIENT_ID, client_hint: "smoke-tv" }),
+    });
+    const deviceGrant = await deviceStart.json() as Record<string, unknown>;
+    check(
+      "device/authorize: 200 with device_code, user_code, verification_uri, expires_in, interval",
+      deviceStart.status === 200 &&
+        typeof deviceGrant["device_code"] === "string" && (deviceGrant["device_code"] as string).length >= 32 &&
+        typeof deviceGrant["user_code"] === "string" && /^[2-9A-HJKMNP-Z]{8}$/.test(deviceGrant["user_code"] as string) &&
+        String(deviceGrant["verification_uri"]).endsWith("/device") &&
+        deviceGrant["expires_in"] === SMOKE_DEVICE_TTL &&
+        deviceGrant["interval"] === SMOKE_DEVICE_INTERVAL,
+      JSON.stringify(deviceGrant).slice(0, 120),
+    );
+
+    const poll = (deviceCode: string) =>
+      fetch(`${core}/device/token`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ device_code: deviceCode }),
+      });
+
+    // The device waits `interval` before its first poll: authorization_pending.
+    await sleep(SMOKE_DEVICE_INTERVAL * 1000 + 300);
+    const pendingPoll = await poll(deviceGrant["device_code"] as string);
+    const pendingJson = await pendingPoll.json() as Record<string, unknown>;
+    check("device/token first in-interval poll -> 400 authorization_pending", pendingPoll.status === 400 && pendingJson["error"] === "authorization_pending", `status=${pendingPoll.status}`);
+
+    // The actor approves on the verification page (web session + CSRF).
+    const devicePage = await jarFetch(jar, `${base}/device`);
+    const deviceHtml = await devicePage.text();
+    const deviceCsrf = hiddenValue(deviceHtml, "csrf");
+    check("GET /device (verification_uri) renders the approval form + CSRF", devicePage.status === 200 && deviceCsrf.length > 0, `status=${devicePage.status}`);
+    const approveRes = await jarFetch(jar, `${base}/device/approve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        csrf: deviceCsrf,
+        user_code: deviceGrant["user_code"] as string,
+        decision: "approve",
+      }).toString(),
+    });
+    const approveHtml = await approveRes.text();
+    check("POST /device/approve (approve) -> 200 confirmation", approveRes.status === 200 && approveHtml.includes("Approved"), `status=${approveRes.status}`);
+
+    await sleep(SMOKE_DEVICE_INTERVAL * 1000 + 300);
+    const successPoll = await poll(deviceGrant["device_code"] as string);
+    const successJson = await successPoll.json() as Record<string, Record<string, unknown> | unknown> & Record<string, unknown>;
+    const successSession = successJson["session"] as Record<string, unknown> | undefined;
+    check(
+      "device/token after approval -> 200 { hsat, session } (pending §4.2.1)",
+      successPoll.status === 200 &&
+        typeof successJson["hsat"] === "string" &&
+        successSession?.["sessionId"] === null &&
+        successSession?.["initialIdCertIssued"] === false,
+      `status=${successPoll.status}`,
+    );
+    const deviceHsat = successJson["hsat"] as string;
+
+    const deviceSessions = await fetch(`${core}/sessions`, { headers: { Authorization: `Bearer ${deviceHsat}` } });
+    check("the device HSAT is a working bearer token (GET /sessions)", deviceSessions.status === 200, `status=${deviceSessions.status}`);
+
+    // §6.10 ends where §6.7 begins: the device requests its initial ID-Cert.
+    const deviceCsr = await generateCsr("helena@cacophony.test", "sess-device-1");
+    const deviceIdcert = await fetch(`${core}/idcert/generate`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${deviceHsat}`, "Content-Type": "text/plain" },
+      body: deviceCsr.csrPem,
+    });
+    check("device continues with the §6.7 flow: initial ID-Cert issued (201)", deviceIdcert.status === 201, `status=${deviceIdcert.status}`);
+
+    const reusePoll = await poll(deviceGrant["device_code"] as string);
+    check("device_code is single-use: post-success poll -> 400 invalid_grant", reusePoll.status === 400, `status=${reusePoll.status}`);
+
+    // Deny path.
+    const denyGrant = await (await fetch(`${core}/device/authorize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ client_id: CLIENT_ID }),
+    })).json() as Record<string, unknown>;
+    await sleep(SMOKE_DEVICE_INTERVAL * 1000 + 300);
+    const denyPending = await poll(denyGrant["device_code"] as string);
+    const denyApprove = await jarFetch(jar, `${base}/device/approve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        csrf: deviceCsrf,
+        user_code: denyGrant["user_code"] as string,
+        decision: "deny",
+      }).toString(),
+    });
+    const denyHtml = await denyApprove.text();
+    check("POST /device/approve (deny) -> 200 denial page", denyApprove.status === 200 && denyHtml.includes("Denied"), `status=${denyApprove.status}`);
+    await sleep(SMOKE_DEVICE_INTERVAL * 1000 + 300);
+    const deniedPoll = await poll(denyGrant["device_code"] as string);
+    const deniedJson = await deniedPoll.json() as Record<string, unknown>;
+    check("device/token after denial -> 400 access_denied", deniedPoll.status === 400 && deniedJson["error"] === "access_denied", `status=${deniedPoll.status}`);
+    check("(sanity) the denied grant was pending right before", denyPending.status === 400, `status=${denyPending.status}`);
+
+    // Expiry path.
+    const expireGrant = await (await fetch(`${core}/device/authorize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ client_id: CLIENT_ID }),
+    })).json() as Record<string, unknown>;
+    await sleep(SMOKE_DEVICE_TTL * 1000 + 500);
+    const expiredPoll = await poll(expireGrant["device_code"] as string);
+    const expiredJson = await expiredPoll.json() as Record<string, unknown>;
+    check("device/token after TTL -> 400 expired_token", expiredPoll.status === 400 && expiredJson["error"] === "expired_token", `status=${expiredPoll.status}`);
+
+    // Unknown device_code.
+    const ghostPoll = await poll("definitely-not-a-device-code");
+    const ghostJson = await ghostPoll.json() as Record<string, unknown>;
+    check("device/token with unknown device_code -> 400 invalid_grant", ghostPoll.status === 400 && ghostJson["error"] === "invalid_grant", `status=${ghostPoll.status}`);
+
+    // slow_down: polling faster than `interval` raises the interval by 5 s
+    // permanently (spec §6.10) — a separate grant, so the happy path above
+    // is unaffected by the escalation.
+    const slowGrant = await (await fetch(`${core}/device/authorize`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ client_id: CLIENT_ID }),
+    })).json() as Record<string, unknown>;
+    const earlyPoll = await poll(slowGrant["device_code"] as string);
+    const earlyPollJson = await earlyPoll.json() as Record<string, unknown>;
+    check("device/token polled too early -> 400 slow_down", earlyPoll.status === 400 && earlyPollJson["error"] === "slow_down", `status=${earlyPoll.status}`);
+    await sleep((SMOKE_DEVICE_INTERVAL + 5) * 1000 + 300);
+    const escalatedPoll = await poll(slowGrant["device_code"] as string);
+    const escalatedJson = await escalatedPoll.json() as Record<string, unknown>;
+    check("after slow_down (+5 s) an in-interval poll -> authorization_pending", escalatedPoll.status === 400 && escalatedJson["error"] === "authorization_pending", `status=${escalatedPoll.status}`);
+
+    // The verification page requires a web session and CSRF.
+    const anonDevice = await fetch(`${base}/device`, { redirect: "manual" });
+    check("GET /device without a web session -> 302 to /login", anonDevice.status === 302 && (anonDevice.headers.get("location") ?? "").includes("/login?next="), `${anonDevice.status} ${anonDevice.headers.get("location")}`);
+    const anonApprove = await fetch(`${base}/device/approve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ csrf: "x", user_code: "ZZZZ9999", decision: "approve" }).toString(),
+    });
+    check("POST /device/approve without a web session -> 401", anonApprove.status === 401, `status=${anonApprove.status}`);
+    const badCsrfApprove = await jarFetch(jar, `${base}/device/approve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ csrf: "wrong", user_code: "ZZZZ9999", decision: "approve" }).toString(),
+    });
+    check("POST /device/approve with a bad CSRF token -> 403", badCsrfApprove.status === 403, `status=${badCsrfApprove.status}`);
+
+    // user_code brute-force throttle (spec §6.10: rate-limited against enumeration).
+    let lastCodeStatus = 0;
+    for (let i = 0; i < 11; i++) {
+      const attempt = await jarFetch(jar, `${base}/device/approve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ csrf: deviceCsrf, user_code: "QQQQ1111", decision: "approve" }).toString(),
+      });
+      lastCodeStatus = attempt.status;
+    }
+    check("11 wrong user_code attempts -> 429 (brute-force throttled)", lastCodeStatus === 429, `status=${lastCodeStatus}`);
+
     // --- logout (M1) -------------------------------------------------------------------------
     const logoutPage = await jarFetch(jar, `${base}/logout`);
     const logoutHtml = await logoutPage.text();
@@ -1872,6 +2060,13 @@ async function main(): Promise<void> {
     check("sessions.json persisted with 0600 (HSATs in the clear)", sessionsMode === 0o600, String(sessionsMode.toString(8)));
     const noncesMode = statSync(join(dataDir, "sensitive_nonces.json")).mode & 0o777;
     check("sensitive_nonces.json persisted with 0600", noncesMode === 0o600, String(noncesMode.toString(8)));
+    check("device_grants.json persisted with 0600 (raw HSAT until handout)", existsSync(join(dataDir, "device_grants.json")) && (statSync(join(dataDir, "device_grants.json")).mode & 0o777) === 0o600);
+    const deviceGrantFile = JSON.parse(readFileSync(join(dataDir, "device_grants.json"), "utf-8")) as Array<{ deviceCodeHash?: string; hsat?: string | null; state?: string }>;
+    check(
+      "no consumed/redeemed device grants are left on disk (single-use)",
+      deviceGrantFile.every((entry) => !(entry.state === "approved" && entry.hsat === null)),
+      `entries=${deviceGrantFile.length}`,
+    );
     const dataMode = statSync(dataDir).mode & 0o777;
     check("data dir is 0700", dataMode === 0o700, String(dataMode.toString(8)));
     const resourcesMode = statSync(join(dataDir, "resources.json")).mode & 0o777;

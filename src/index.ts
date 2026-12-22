@@ -16,6 +16,7 @@ import { wellKnownRoute } from "./routes/wellknown.js";
 import { coreRoute } from "./routes/core.js";
 import { rawrRoute } from "./routes/rawr.js";
 import { devLoginRoute } from "./routes/devlogin.js";
+import { deviceRoute, DeviceGrantStore } from "./routes/device.js";
 import { UserStore, bootstrapAdmin } from "./auth/accounts.js";
 import { WebSessionStore, LoginRateLimiter } from "./auth/websessions.js";
 import { ensureOidcKey } from "./oidc/keys.js";
@@ -57,6 +58,9 @@ async function main(): Promise<void> {
     { quotaBytes: config.rawr.quota_bytes, maxRidChars: config.rawr.max_rid_chars },
     events,
   );
+  // §6.10 input-constrained device flow: device grants (hashed device codes,
+  // short-lived user codes, HSAT handed out once at the next poll).
+  const deviceGrants = new DeviceGrantStore(dataDir);
 
   // --- M1: embedded OIDC provider + accounts + browser sessions -----------
   const users = new UserStore(dataDir);
@@ -83,7 +87,7 @@ async function main(): Promise<void> {
   app.get("/", (c) =>
     c.json({
       name: "cacophony",
-      version: "0.4.0",
+      version: "0.5.0",
       well_known: "/.well-known/polyproto-core",
       core_api: `${config.server.public_base_url}/.p2/core/`,
       oidc_discovery: "/.well-known/openid-configuration",
@@ -96,6 +100,8 @@ async function main(): Promise<void> {
 
   app.route("/", wellKnownRoute(config));
   app.route("/", coreRoute(config, identity, sessions, foreignSessions, federation, events, actorCerts, keyTrials, sensitive));
+  // The §6.10 device flow: core API endpoints + the human verification page.
+  app.route("/", deviceRoute({ config, users, webSessions, sessions, events, grants: deviceGrants }));
   if (config.rawr.enabled) {
     app.route("/", rawrRoute(rawr, sessions, foreignSessions, events, config.server.domain));
   }

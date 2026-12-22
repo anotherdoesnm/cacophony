@@ -16,7 +16,7 @@ polyproto-sdk @ main). The newest pre-compiled OpenAPI snapshot in
 primary source here, as always. v0.4.0 adds the M2 s2s slice (outbound
 federation, `POST /session/auth` completion, FSATs) on top of the v0.3.0
 audit + the v0.3.1 bugfix round; every new behavior is covered by the smoke
-suite (now 117 checks, including a full cross-instance key trial).
+suite (now 139 checks, including a full cross-instance key trial and the §6.10 device flow through to a device ID-Cert).
 
 Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 **prose > SDK > stale OpenAPI** and note the discrepancy below.
@@ -76,8 +76,8 @@ Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 | §6.6.3 validation: signature under JWKS, iss, aud (exactly the client id, additional audiences rejected), sub == session subject, nonce single-use + unexpired + matching, auth_time present and `now − auth_time ≤ max_auth_age`, exp | **yes** | Implemented in full; any failure → 403 (a JSON-null JWT header is a malformed proof → 403, regression-tested); the nonce is consumed before performing the action; failed proofs do **not** burn the nonce. **Deviation:** aud is the *public client's* client_id (the home server and OP are the same process in the embedded deployment — there is no separate "home server's OIDC client ID" toward itself). |
 | §6.7 witnessed login: HSAT after exchange; one initial ID-Cert per HSAT; additional issuance = sensitive action; same-key renewal not sensitive | **yes** | Renewal per §9.1. |
 | §6.8 foreign server authentication (GET /session/auth → challenge; POST completion → FSAT) | **yes** | GET implemented exactly; POST now completes the full §6.8 flow: outbound fetch + verification of the actor's ID-Cert chain from their home server (§5.2 discovery, §9.6 cache envelopes, §9.7.1 freshness — invalidated and stale-window entries are dropped, fail closed), Ed25519 signature check over the challenge string, FSAT minted (stored hashed) and returned as `{fsat, session}`. Local FIDs still answer 400 (they belong to the witnessed OIDC flow, §6.7). Unreachable home server → 502; verification failure → 403. Foreign actors cannot receive ID-Certs here (403 — spec §6.8/§12: home server's exclusive job). |
-| §6.9 automated actor authentication (bots) | **no** [M3] | |
-| §6.10 device authorization flow (RFC 8628) | **no** [M2] | |
+| §6.9 automated actor authentication (bots) | **no** [M3] | Spec §6.9 itself is still a TODO in beta.16 ("long-lived opaque tokens", API undefined). |
+| §6.10 input-constrained device authentication ("modeled after RFC 8628") | **yes** | `POST /.p2/core/v1/device/authorize` → `{device_code, user_code, verification_uri, expires_in, interval}`; polling `POST /.p2/core/v1/device/token {device_code}` answers `authorization_pending` / `slow_down` (interval +5 s, permanent for the grant) / `expired_token` / `access_denied` / `{hsat, session}`. The verification_uri (`GET /device`) is the approval page behind the embedded OIDC web login (CSRF + web session); approval mints the HSAT + §4.2.1 pending session, handed out at the next in-interval poll — device_code single-use, user_code 8 unambiguous chars, TTL 10 min (recommended), per-IP brute-force throttle on user_code verification, polling rate-limited per device_code. The device then continues with the §6.7 ID-Cert flow (smoke-tested through to an issued device ID-Cert). Discovery advertises `device_authorization_endpoint` (OIDC Discovery field; the flow deliberately does NOT use the RFC 8628 grant at `/token`). **Shape note:** the prose names the response fields only in the diagram; the success body `{hsat, session}` mirrors our `/token` extension and the §6.8 `{fsat, session}` completion — flagged as a drift watch item, not a prose violation. |
 | §6.11 NEW_SESSION visibility event | **no** [M3] | Needs the gateway; the event bus carries `session.created`. |
 
 ## 9. Credential Lifecycle and Message Verification
@@ -164,20 +164,34 @@ Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 
 ## Not yet implemented (routes without handlers)
 
-`/abuse`, `/data` (export), `/device/*`, `/gateway`, `/key/server`,
+`/abuse`, `/data` (export), `/gateway`, `/key/server`,
 `/messages*` (re-signing), `/migration/*`, `/redirect/extern`, `/services*`,
 `/session/idcert/extern`, `/session/keymaterial*`, SCIM `/scim/v2/*`,
-profile routes — milestones M2/M3; see README for the plan.
+profile routes — milestones M2/M3; see README for the plan. (`/device/authorize`
+and `/device/token` are implemented — see the §6.10 row.)
 
 stimmgabel (the ecosystem conformance test suite) is not published yet —
-`npm run smoke` (117 checks) remains the executable conformance control, plus
+`npm run smoke` (139 checks) remains the executable conformance control, plus
 `scripts/openssl_check.ts` for DER-level inspection of issued certificates.
 The M2 slice is smoke-tested across two live cacophony instances (the actor's
 home server issues the real cert; the authenticating server fetches and
-verifies it over HTTP). Cross-implementation testing against
-[sonata](https://codeberg.org/polyphony/sonata) is currently limited to the
-well-known + `idcert/server` wire formats (sonata mounts those; its
-`idcert/actor`, keytrial and session-auth routes are not implemented as of
-2026-12) — see README "Conformance". [josata](https://codeberg.org/mewi/josata)
-serves none of the core routes yet (its own endpoints doc lists them all as
-"wontfix"), so it cannot act as an s2s peer.
+verifies it over HTTP). The §6.10 device flow is smoke-tested end-to-end
+through to a device-issued ID-Cert.
+
+**Cross-implementation s2s peers, re-checked 2026-12-22:** neither available
+implementation can currently act as an s2s test peer.
+[sonata](https://codeberg.org/polyphony/sonata) (Rust, official reference) —
+targets beta.13-era wire formats; its README route table marks `idcert/server`,
+`idcert/actor`, `session/auth` (GET+POST) and `keytrial` as *partial
+coverage* as of 2026-12 (up from "not mounted" earlier — moving, but not
+usable for a full cross-implementation key trial yet), and it needs a Rust
+toolchain + PostgreSQL to build/run at all. [josata](https://codeberg.org/mewi/josata)
+(Deno/Elysia, "sonata but scrappy javascript", by mewi) — serves only
+`/.well-known/polyproto-core`, a non-spec `/.nonp2/core/v1/idcert` route and
+an OIDC *client* flow toward an upstream IdP; it has **no** s2s surface at all
+(no server/actor cert serving, no key trials), so it cannot act as an s2s peer
+in principle today. Its one useful signal for cacophony: it models the
+multi-party deployment (home server as OIDC client toward an external IdP) —
+the same mode our roadmap calls "upstream external IdP mode" (M2). Until
+sonata's federation routes are complete, the two-instance self-federation
+smoke suite remains the only executable s2s conformance control.

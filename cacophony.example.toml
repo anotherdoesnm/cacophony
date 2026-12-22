@@ -9,7 +9,8 @@ SPDX-License-Identifier: MPL-2.0
 #   CACOPHONY_PORT, CACOPHONY_HOST, CACOPHONY_DATA, CACOPHONY_DOMAIN,
 #   CACOPHONY_PUBLIC_BASE_URL, CACOPHONY_ISSUER, CACOPHONY_DEV_LOGIN,
 #   CACOPHONY_ADMIN_USERNAME, CACOPHONY_ADMIN_PASSWORD, CACOPHONY_CONFIG,
-#   CACOPHONY_KEYTRIAL_TTL_S, CACOPHONY_S2S_ALLOW_HTTP,
+#   CACOPHONY_KEYTRIAL_TTL_S, CACOPHONY_DEVICE_USER_CODE_TTL_S,
+#   CACOPHONY_DEVICE_POLL_INTERVAL_S, CACOPHONY_S2S_ALLOW_HTTP,
 #   CACOPHONY_S2S_TIMEOUT_MS, CACOPHONY_S2S_HOST_OVERRIDES (JSON)
 
 [server]
@@ -51,6 +52,11 @@ challenge_ttl_s = 600
 max_auth_age_s = 120
 # Key-trial challenge string lifetime, seconds (spec §6.6.2/§4.6 "expires").
 keytrial_ttl_s = 300
+# Input-constrained device flow (spec §6.10): user_code/device_code lifetime —
+# the spec recommends at most 10 minutes.
+device_user_code_ttl_s = 600
+# §6.10 polling interval; polling faster answers slow_down and adds 5 s.
+device_poll_interval_s = 5
 # Cookie Secure attribute: "auto" (from issuer scheme) | true | false.
 secure_cookies = "auto"
 

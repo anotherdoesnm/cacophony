@@ -233,6 +233,10 @@ export function oidcProvider(deps: OidcDependencies): Hono {
       jwks_uri: `${base}/.well-known/jwks.json`,
       response_types_supported: ["code"],
       grant_types_supported: ["authorization_code"],
+      // §6.10 input-constrained device flow: custom endpoints, NOT the RFC 8628
+      // grant at /token — advertise the device authorization endpoint (OIDC
+      // Discovery) so devices can find it.
+      device_authorization_endpoint: `${base}/.p2/core/v1/device/authorize`,
       subject_types_supported: ["public"],
       id_token_signing_alg_values_supported: ["EdDSA"],
       token_endpoint_auth_methods_supported: ["none"],

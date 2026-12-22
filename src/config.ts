@@ -41,6 +41,11 @@ export interface CacophonyConfig {
     max_auth_age_s: number;
     /** Key-trial challenge string lifetime (§4.6 "expires"). */
     keytrial_ttl_s: number;
+    /** Input-constrained device flow (§6.10): user_code / device_code lifetime
+     *  — the spec recommends at most 10 minutes. */
+    device_user_code_ttl_s: number;
+    /** §6.10 polling interval in seconds; slow_down adds 5 s each time. */
+    device_poll_interval_s: number;
     /** `auto` derives from public_base_url scheme; `true`/`false` force. */
     secure_cookies: "auto" | boolean;
   };
@@ -96,6 +101,8 @@ const DEFAULTS: CacophonyConfig = {
     challenge_ttl_s: 600,
     max_auth_age_s: 120,
     keytrial_ttl_s: 300,
+    device_user_code_ttl_s: 600,
+    device_poll_interval_s: 5,
     secure_cookies: "auto",
   },
   oidc: {
@@ -200,6 +207,12 @@ export function loadConfig(configPath?: string): CacophonyConfig {
   }
   if (process.env["CACOPHONY_KEYTRIAL_TTL_S"]) {
     config.auth.keytrial_ttl_s = Number(process.env["CACOPHONY_KEYTRIAL_TTL_S"]);
+  }
+  if (process.env["CACOPHONY_DEVICE_USER_CODE_TTL_S"]) {
+    config.auth.device_user_code_ttl_s = Number(process.env["CACOPHONY_DEVICE_USER_CODE_TTL_S"]);
+  }
+  if (process.env["CACOPHONY_DEVICE_POLL_INTERVAL_S"]) {
+    config.auth.device_poll_interval_s = Number(process.env["CACOPHONY_DEVICE_POLL_INTERVAL_S"]);
   }
 
   // --- [s2s] -----------------------------------------------------------------

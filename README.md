@@ -9,18 +9,19 @@ SPDX-License-Identifier: MPL-2.0
 An independent, vibe-coded **polyproto-core home server** in TypeScript — with a
 **built-in OIDC provider** running the **Witnessed Authorization Code Flow**
 (M1 done), working **RawR** (content-addressed resources with per-resource
-ACLs), and working **outbound s2s federation** (M2 slice: foreign actor
-key-trial authentication over the wire) — none of which existing
+ACLs), working **outbound s2s federation** (M2 slice: foreign actor
+key-trial authentication over the wire) and the **input-constrained device
+flow** (§6.10, “modeled after RFC 8628”) — none of which existing
 implementations ship yet (sonata has parts on the roadmap; josata targets
 the same spec).
 
 The name: polyphony is many voices agreeing; cacophony is your own noise in
 the mix. Your home, your rules, your noise.
 
-> **Status: v0.4.0, milestone M1 done (+ bugfix round) + first M2 slice
-> (outbound s2s federation).** Multi-account capable but still single-tenant
-> oriented, not audited, spec is a beta and will change. Do not feed it your
-> production identity yet.
+> **Status: v0.5.0, milestone M1 done (+ bugfix round) + two M2 slices
+> (outbound s2s federation, device authorization flow).** Multi-account
+> capable but still single-tenant oriented, not audited, spec is a beta and
+> will change. Do not feed it your production identity yet.
 
 ## What works (and what does not)
 
@@ -54,7 +55,8 @@ still beta.13-era). The full requirement-by-requirement audit lives in
 | Sessions | Foreign sessions: FSATs stored **hashed**, one active token per session (§6.4), listed/revoked like home sessions | ✓ |
 | Sessions | **Dev login** `POST /.p2/dev/login` | ✓ behind `CACOPHONY_DEV_LOGIN=1`, **off by default (404)** |
 | Sessions | SCIM provisioning — prose beta.16 still says MUST, but demotion to optional is proposed ([polyproto-dot-org#235](https://codeberg.org/polyphony/polyproto-dot-org/issues/235), Stage A, unmerged); embedded-IdP accounts until the spec moves | ✗ [M2] |
-| Sessions | Device grant, bots, upstream external IdP mode | ✗ (M2/M3) |
+| Sessions | **Input-constrained device flow** (§6.10): `POST /device/authorize` → codes; polling `POST /device/token` (`authorization_pending`/`slow_down`/`expired_token`/`access_denied`/HSAT); approval page on the verification_uri behind the OIDC web login; single-use device_code, brute-force-throttled user_code | ✓ |
+| Sessions | Bots (§6.9 — spec TODO upstream), upstream external IdP mode | ✗ (M2/M3) |
 | RawR | `POST /resource/{rid}` — upload, client-chosen RID (charLimit configurable, 414 `RID_TOO_LONG`), required Content-Length (411), quota (413 `TOO_LARGE` + `remainingStorageBytes`), dedup by sha-256, `UPLOAD_FORBIDDEN` for foreign FIDs | ✓ |
 | RawR | `GET /resource/{rid}` — anonymous read of public resources; ambiguous 404 for private (read/info/upload-to-foreign-RID/delete all leak nothing) | ✓ |
 | RawR | `PUT /resource/{rid}` (ACL modify), `DELETE`, `GET /resource/{rid}/info/`, `GET /resource/resources`, `GET /resource/usage` | ✓ |
@@ -109,13 +111,38 @@ helena@homea.test wants an account on THIS server (cacophony.test)
      ID-Cert issuance and RawR uploads stay home-only (403)
 ```
 
+## Device login in one minute (M2 slice, spec §6.10)
+
+```text
+the smart TV can't do a browser OIDC flow
+  └─ POST /.p2/core/v1/device/authorize { client_id }
+       → { device_code, user_code, verification_uri, expires_in, interval }
+  └─ the TV shows the user_code; it polls every `interval` seconds:
+       POST /.p2/core/v1/device/token { device_code }
+       → authorization_pending … slow_down (+5 s) … expired_token … access_denied
+  └─ helena visits the verification_uri in a real browser → embedded OIDC
+     login → approves the user_code (CSRF-protected form)
+  └─ the TV's next in-interval poll → { hsat, session }   (§4.2.1 pending)
+  └─ POST /idcert/generate with the HSAT — the device gets its ID-Cert,
+     exactly like any other client (§6.7 starts where §6.10 ends)
+```
+
+In the spec's multi-party diagram the home server then exchanges an
+authorization code with an upstream IdP as a confidential client; in this
+embedded deployment the home server **is** the IdP, so the actor's
+authenticated, CSRF-protected approval on the verification page is the
+witnessed exchange. The flow deliberately does **not** use the RFC 8628
+grant at `/token` (spec: "a custom device authorization flow is used") —
+but the standard `device_authorization_endpoint` discovery field points
+clients at `/.p2/core/v1/device/authorize`.
+
 ## Quickstart
 
 ```sh
 npm install
 cp cacophony.example.toml cacophony.toml   # edit domain/public_base_url/credentials
 npm run dev                                # serves http://127.0.0.1:8477
-npm run smoke                              # 117-check end-to-end beta.16 conformance test
+npm run smoke                              # 139-check end-to-end beta.16 conformance test
 ```
 
 Bootstrap the first account on an empty data dir:
@@ -185,6 +212,7 @@ data/                # 0700
 ├── sensitive_nonces.json  # sensitive-action challenge nonces, kept forever (§6.6.1, 0600)
 ├── sessions.json          # HSAT session records (0600)
 ├── foreign_sessions.json  # FSAT records — SHA-256 hashes only, never the tokens (§6.8, 0600)
+├── device_grants.json    # §6.10 device grants — hashed device codes; raw HSAT only until handout (0600)
 ├── resources.json         # RID -> {sha256, size, owner, ACL} (0600)
 └── blobs/<sha256>         # content-addressed blobs, deduplicated (0600, dir 0700)
 ```
@@ -198,27 +226,59 @@ other.
 
 - **M2 (in progress)**: ~~outbound s2s cert fetching + `POST /session/auth`
   completion~~ — **done in v0.4.0** (foreign actor authentication, FSATs,
-  cross-instance smoke). Remaining M2 chunks: SCIM provisioning (externalId =
-  `iss|sub` mapping) — kept on the roadmap, but per
+  cross-instance smoke). ~~Input-constrained device flow (§6.10)~~ — **done
+  in v0.5.0** (device/authorize + device/token polling with the full
+  authorization_pending/slow_down/expired_token/access_denied/HSAT state
+  machine, verification page behind the OIDC web login, single-use
+  device_codes, smoke-tested through to a device-issued ID-Cert). Remaining
+  M2 chunks: SCIM provisioning (externalId = `iss|sub` mapping) — kept on
+  the roadmap, but per
   [polyproto-dot-org#235](https://codeberg.org/polyphony/polyproto-dot-org/issues/235)
   SCIM may end up optional-for-whoever-wants-it rather than MUST; watch that
-  issue. Then: device authorization grant, SQLite metadata, upstream
-  external IdP mode (confidential client toward a third-party OP).
+  issue. Then: SQLite metadata, upstream external IdP mode (confidential
+  client toward a third-party OP).
 - **M3**: gateway events over the event-bus seam (spec §10 opcodes; MQTT
   upstream proposal pending — see polyphony discussions), RawR redirects
   (308), previews, export/import (§12.7), migration redirects.
 - **Conformance**: run [stimmgabel](https://codeberg.org/polyphony/stimmgabel)
   against issued certs/signatures once it is ready; re-audit on every spec
-  bump (beta.16 audit done in v0.3.0 — see below). Interop: point
-  `[s2s.host_overrides]` at a sonata instance to cross-check
-  well-known/server-cert wire formats (sonata's `idcert/actor` and keytrial
-  routes are not mounted as of 2026-12, so a full cross-implementation key
-  trial will have to wait for them).
+  bump (beta.16 audit done in v0.3.0 — see below). Interop re-check
+  (2026-12-22): **neither sonata nor josata can serve as an s2s test peer
+  today.** [sonata](https://codeberg.org/polyphony/sonata) (Rust, official)
+  targets beta.13 wire formats; its route table now marks `idcert/server`,
+  `idcert/actor`, `session/auth` and `keytrial` as *partial coverage* —
+  progress, but a full cross-implementation key trial needs them complete —
+  and it requires a Rust toolchain + PostgreSQL to build at all. A
+  `[s2s.host_overrides]` cross-check of well-known/server-cert wire formats
+  against a hosted sonata instance is the first interop target once one is
+  reachable. [josata](https://codeberg.org/mewi/josata) (Deno, third-party)
+  serves only well-known + a non-spec `/.nonp2/...` idcert route and an OIDC
+  *client* toward an upstream IdP — zero s2s surface, not a peer (though it
+  usefully models the upstream-external-IdP deployment that is on our M2
+  roadmap). Until then the two-instance self-federation smoke suite is the
+  executable s2s control.
 - **Profiles**: §3.4 profile IDs have no routes in any implementation yet —
   tracked as an open question, not scheduled.
 
-## Design notes / known limitations (v0.4.0)
+## Design notes / known limitations (v0.5.0)
 
+- **v0.5.0 M2 slice** (input-constrained device flow, §6.10):
+  `device_code`s are stored as sha-256 hashes (like FSATs) and are
+  single-use — the grant is deleted at the poll that hands out the HSAT, and
+  unknown/consumed codes answer `invalid_grant`. user_codes are 8
+  unambiguous characters (no `0/O`, `1/I/L`), TTL 600 s (the spec's
+  recommended 10-minute maximum), and each wrong verification attempt is
+  per-IP throttled (10 misses / 15 min, then 429) per the spec's brute-force
+  requirement; polling is rate-limited per device_code with the spec's
+  `slow_down` semantics — the +5 s interval increase is permanent for the
+  grant, as in RFC 8628. The HSAT + §4.2.1 pending session are minted at
+  approval time and handed out at the next in-interval poll (persisted in
+  `device_grants.json`, 0600; the raw HSAT is dropped once handed out, and
+  never survives a restart after handout). **Shape note:** the prose defines
+  the response fields only in the sequence diagram; the success body is
+  `{ hsat, session }`, mirroring our `/token` extension and the §6.8
+  `{fsat, session}` completion — tracked as a drift watch item in
+  docs/conformance.md.
 - **v0.4.0 M2 slice** (outbound s2s federation, smoke-tested across two
   live instances): `POST /session/auth` now fetches the foreign home
   server's well-known + server ID-Cert + actor ID-Certs and verifies them
