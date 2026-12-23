@@ -84,6 +84,13 @@ export class DeviceGrantStore {
     };
   }
 
+  /** Account deletion (§12.2, v0.8.0): drop grants approved by the deleting
+   * actor before their device redeemed them. Returns the number of removed
+   * grants; pending (not-yet-approved) grants carry no fid and stay. */
+  deleteForFid(fid: string): number {
+    return Number(this.db.prepare("DELETE FROM device_grants WHERE fid = ?").run(fid).changes);
+  }
+
   create(userCode: string, interval: number, ttlSeconds: number, clientHint: string): { deviceCode: string } {
     const deviceCode = randomBytes(32).toString("base64url");
     const now = Math.floor(Date.now() / 1000);

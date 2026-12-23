@@ -44,6 +44,8 @@ export class RedirectStore {
   private readonly upsert: StatementSync;
   private readonly select: StatementSync;
   private readonly removeStmt: StatementSync;
+  private readonly removeByTarget: StatementSync;
+  private readonly selectByTarget: StatementSync;
 
   constructor(store: Store) {
     // v0.7.0 schema addition: CREATE TABLE IF NOT EXISTS keeps pre-0.7.0
@@ -69,6 +71,8 @@ export class RedirectStore {
     );
     this.select = store.db.prepare("SELECT * FROM redirects WHERE source_fid = ?");
     this.removeStmt = store.db.prepare("DELETE FROM redirects WHERE source_fid = ?");
+    this.removeByTarget = store.db.prepare("DELETE FROM redirects WHERE target_fid = ?");
+    this.selectByTarget = store.db.prepare("SELECT source_fid FROM redirects WHERE target_fid = ?");
   }
 
   /** Insert or replace the record for a source actor (a new target resets the
@@ -110,5 +114,16 @@ export class RedirectStore {
 
   remove(sourceFid: string): boolean {
     return this.removeStmt.run(sourceFid).changes > 0;
+  }
+
+  /** Account deletion (§12.2, v0.8.0): a deleted actor can no longer be a
+   * valid redirection target ("Redirection targets MUST be valid actors"), so
+   * every redirect that POINTS AT the deleted FID is removed. Returns the
+   * source FIDs of the dropped records (for event logging). */
+  removeAllByTarget(targetFid: string): string[] {
+    const rows = this.selectByTarget.all(targetFid) as Array<{ source_fid: string }>;
+    if (rows.length === 0) return [];
+    this.removeByTarget.run(targetFid);
+    return rows.map((row) => row.source_fid);
   }
 }

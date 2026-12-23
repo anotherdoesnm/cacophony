@@ -16,6 +16,8 @@ import { EventBus } from "./events/bus.js";
 import { wellKnownRoute } from "./routes/wellknown.js";
 import { coreRoute } from "./routes/core.js";
 import { migrationRoute } from "./routes/migration.js";
+import { accountRoute } from "./routes/account.js";
+import { DeletedAccountStore } from "./migration/deleted.js";
 import { RedirectStore } from "./migration/redirects.js";
 import { rawrRoute } from "./routes/rawr.js";
 import { devLoginRoute } from "./routes/devlogin.js";
@@ -81,11 +83,22 @@ async function main(): Promise<void> {
   // short-lived user codes, HSAT handed out once at the next poll).
   const deviceGrants = new DeviceGrantStore(store, config.auth.device_redeem_grace_s);
   // §12.2.1 identity-migration redirects (v0.7.0): one redirect record per
-  // source actor, dual-confirmation, 307 once active.
+  // source actor, dual-confirmation, 307 once active — 308 once the source
+  // deletes their account (§12.2, v0.8.0; deleted-account marker = switch).
   const redirects = new RedirectStore(store);
+  const deletedAccounts = new DeletedAccountStore(store);
 
   // --- M1: embedded OIDC provider + accounts + browser sessions -----------
-  const users = new UserStore(store);
+  // v0.8.0: a (re-)created account purges a stale §12.2.1 redirect + deleted
+  // marker for its FID — a fresh identity must not inherit the deleted
+  // predecessor's 308 toward some third actor.
+  const users = new UserStore(store, (username: string) => {
+    const fid = `${username}@${config.server.domain}`;
+    if (deletedAccounts.purge(fid)) {
+      redirects.remove(fid);
+      console.log(`[account] re-registered ${fid}: stale redirect + deleted marker purged`);
+    }
+  });
   await bootstrapAdmin(
     users,
     config.auth.bootstrap_admin_username,
@@ -133,9 +146,27 @@ async function main(): Promise<void> {
   app.route("/", oidcProvider({ config, users, webSessions, sessions, events, key: oidcKey, limiter, upstream }));
 
   app.route("/", wellKnownRoute(config));
-  app.route("/", coreRoute(config, identity, sessions, foreignSessions, federation, events, actorCerts, keyTrials, sensitive, redirects));
+  app.route("/", coreRoute(config, identity, sessions, foreignSessions, federation, events, actorCerts, keyTrials, sensitive, redirects, deletedAccounts));
   // §12.2.1 identity migration: redirect establishment/removal routes.
   app.route("/", migrationRoute(config, sessions, foreignSessions, redirects, federation, events, actorCerts, keyTrials));
+  // §12.2 account deletion (v0.8.0): DELETE /account — sensitive action,
+  // transactional sweep, surviving source-redirects answer 308 afterwards.
+  app.route("/", accountRoute({
+    config,
+    store,
+    sessions,
+    foreignSessions,
+    users,
+    webSessions,
+    deviceGrants,
+    actorCerts,
+    keyTrials,
+    redirects,
+    deletedAccounts,
+    rawr,
+    events,
+    sensitive,
+  }));
   // The §6.10 device flow: core API endpoints + the human verification page.
   app.route("/", deviceRoute({ config, users, webSessions, sessions, events, grants: deviceGrants }));
   if (config.rawr.enabled) {

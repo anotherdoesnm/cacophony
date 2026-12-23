@@ -83,6 +83,7 @@ const HOME_A = "homea.test";
 
 const HELENA = { username: "helena", password: "helena-pass-9" };
 const MALTE = { username: "malte", password: "malte-pass-7" };
+const WANDERER = { username: "wanderer", password: "wanderer-pass-9" };
 
 let passed = 0;
 let failed = 0;
@@ -439,7 +440,7 @@ async function main(): Promise<void> {
   const dataDir = mkdtempSync(join(tmpdir(), "cacophony-smoke-"));
   const dataDir2 = mkdtempSync(join(tmpdir(), "cacophony-smoke2-"));
   const dataDir3 = mkdtempSync(join(tmpdir(), "cacophony-smoke3-"));
-  console.log(`\ncacophony smoke test v0.7.2 (data: ${dataDir}, home-a: ${dataDir2}, upstream: ${dataDir3})\n`);
+  console.log(`\ncacophony smoke test v0.8.0 (data: ${dataDir}, home-a: ${dataDir2}, upstream: ${dataDir3})\n`);
 
   // Ports first: the main instance's [s2s.host_overrides] must point at the
   // home-a instance and the stub server, so their ports need to be known
@@ -462,6 +463,7 @@ async function main(): Promise<void> {
       users: [
         { id: "u-smoke-helena", username: "helena", password: await hashPassword(HELENA.password), createdAt: now, grants: {} },
         { id: "u-smoke-malte", username: "malte", password: await hashPassword(MALTE.password), createdAt: now, grants: {} },
+        { id: "u-smoke-wanderer", username: "wanderer", password: await hashPassword(WANDERER.password), createdAt: now, grants: {} },
       ],
     }),
   );
@@ -591,7 +593,7 @@ async function main(): Promise<void> {
     const migratedUsers = smokeDb.prepare("SELECT username FROM users ORDER BY username").all() as Array<{ username: string }>;
     check(
       "imported accounts are queryable in cacophony.db",
-      migratedUsers.map((u) => u.username).join(",") === "helena,malte",
+      migratedUsers.map((u) => u.username).join(",") === "helena,malte,wanderer",
       JSON.stringify(migratedUsers),
     );
     smokeDb.close();
@@ -3377,6 +3379,264 @@ async function main(): Promise<void> {
       "periodic sweeper dropped the expired grant with no further traffic (invalid_grant, not expired_token)",
       sweepPoll.status === 400 && sweepPollJson.error === "invalid_grant",
       `status=${sweepPoll.status} error=${sweepPollJson.error}`,
+    );
+
+    // --- v0.8.0: account deletion (spec §12.2) -----------------------------------------
+    // A dedicated actor runs the whole deletion lifecycle: login, initial
+    // ID-Cert, RawR resource, dual-confirmed §12.2.1 redirects (as source AND
+    // as target), then DELETE /account with the §6.6 sensitive proof. After
+    // deletion: sessions dead, the surviving source redirect answers 308
+    // (server's prose-allowed choice), target-side redirects are removed,
+    // resources are gone — and a re-registered FID starts clean.
+    const wandererFid = `${WANDERER.username}@cacophony.test`;
+    const jarW = new CookieJar();
+    const flowW = await runFlow(base, {
+      jar: jarW,
+      username: WANDERER.username,
+      password: WANDERER.password,
+      state: "delete-wanderer",
+      clientHint: "smoke-delete",
+    });
+    const hsatW = flowW.tokenJson["hsat"] as string;
+    const authW = { Authorization: `Bearer ${hsatW}` };
+    check(
+      "deletion setup: wanderer login mints an HSAT",
+      typeof hsatW === "string" && hsatW.length > 0,
+      `len=${(hsatW ?? "").length}`,
+    );
+    const wandererCsr = await generateCsr(wandererFid, "sess-wanderer-1");
+    const issueW = await fetch(`${core}/idcert`, {
+      method: "POST",
+      headers: { ...authW, "Content-Type": "text/plain" },
+      body: wandererCsr.csrPem,
+    });
+    const issueWJson = (await issueW.json()) as { idCert?: string; error?: string };
+    const wandererSerial = Number(
+      BigInt(`0x${new X509Certificate(issueWJson.idCert ?? "-----BEGIN CERTIFICATE-----FAKE-----END CERTIFICATE-----").serialNumber}`).toString(10),
+    );
+    check("deletion setup: wanderer initial ID-Cert issued (201)", issueW.status === 201, issueWJson.error);
+
+    const accessPubO = encodeURIComponent(JSON.stringify({ private: false, public: true }));
+    const uploadW = await fetch(`${core}/resource/wanderer-note.txt?resourceAccessProperties=${accessPubO}`, {
+      method: "POST",
+      headers: { ...authW, "Content-Type": "text/plain" },
+      body: "wanderer's precious note",
+    });
+    check("deletion setup: wanderer RawR resource uploaded (204)", uploadW.status === 204, `status=${uploadW.status}`);
+
+    // Redirect #1: wanderer (SOURCE) -> helena, dual confirmation.
+    const chalO1 = await fetch(`${core}/session/auth`);
+    const trialO1 = ((await chalO1.json()) as { trial?: string }).trial!;
+    const sigO1 = Buffer.from(
+      await crypto.subtle.sign("Ed25519", wandererCsr.keys.privateKey, Buffer.from(trialO1, "utf8")),
+    ).toString("hex");
+    const completionO1 = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signature: sigO1, fid: wandererFid, serialNumber: wandererSerial }),
+    });
+    const srcO1 = await fetch(`${core}/migration/redirect`, {
+      method: "POST",
+      headers: {
+        ...authW,
+        "Content-Type": "text/plain",
+        "X-P2-core-keytrial": JSON.stringify([{ signature: sigO1, fid: wandererFid, serialNumber: wandererSerial }]),
+      },
+      body: migHelenaFid,
+    });
+    const tgtO1 = await fetch(`${core}/redirect/extern?redirectSourceFid=${encodeURIComponent(wandererFid)}`, {
+      method: "POST",
+      headers: persAuth,
+    });
+    const redirW307 = await fetch(`${core}/idcert/actor/${wandererFid}`, { redirect: "manual" });
+    check(
+      "deletion setup: dual-confirmed redirect answers 307 while the account is alive",
+      completionO1.status === 200 && srcO1.status === 202 && (tgtO1.status === 200 || tgtO1.status === 202) && redirW307.status === 307,
+      `completion=${completionO1.status} src=${srcO1.status} tgt=${tgtO1.status} redir=${redirW307.status}`,
+    );
+
+    // Redirect #2: helena (SOURCE) -> wanderer — wanderer is the TARGET here;
+    // the deletion must drop this record ("Redirection targets MUST be valid
+    // actors").
+    const chalO2 = await fetch(`${core}/session/auth`);
+    const trialO2 = ((await chalO2.json()) as { trial?: string }).trial!;
+    const sigO2 = Buffer.from(
+      await crypto.subtle.sign("Ed25519", keys.privateKey, Buffer.from(trialO2, "utf8")),
+    ).toString("hex");
+    const completionO2 = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signature: sigO2, fid: migHelenaFid, serialNumber: migSerialCurrent }),
+    });
+    const srcO2 = await fetch(`${core}/migration/redirect`, {
+      method: "POST",
+      headers: {
+        ...persAuth,
+        "Content-Type": "text/plain",
+        "X-P2-core-keytrial": JSON.stringify([{ signature: sigO2, fid: migHelenaFid, serialNumber: migSerialCurrent }]),
+      },
+      body: wandererFid,
+    });
+    const tgtO2 = await fetch(`${core}/redirect/extern?redirectSourceFid=${encodeURIComponent(migHelenaFid)}`, {
+      method: "POST",
+      headers: authW,
+    });
+    const redirH307 = await fetch(`${core}/idcert/actor/${migHelenaFid}`, { redirect: "manual" });
+    check(
+      "deletion setup: redirect where wanderer is the TARGET is active (helena -> 307)",
+      completionO2.status === 200 && srcO2.status === 202 && (tgtO2.status === 200 || tgtO2.status === 202) && redirH307.status === 307,
+      `completion=${completionO2.status} src=${srcO2.status} tgt=${tgtO2.status} redir=${redirH307.status}`,
+    );
+
+    // DELETE /account: always a sensitive action (§6.6).
+    const delChallenge = await fetch(`${core}/account`, { method: "DELETE", headers: authW });
+    const delChallengeJson = (await delChallenge.json()) as {
+      type?: string;
+      nonce?: string;
+      max_auth_age?: number;
+    };
+    check(
+      "DELETE /account without proof -> 401 sensitive_action_required with nonce (§6.6)",
+      delChallenge.status === 401 &&
+        delChallengeJson.type === "sensitive_action_required" &&
+        typeof delChallengeJson.nonce === "string" &&
+        delChallengeJson.nonce.length >= 32 &&
+        delChallengeJson.nonce.length <= 64 &&
+        delChallengeJson.max_auth_age === SMOKE_MAX_AUTH_AGE,
+      `status=${delChallenge.status} nonce=${delChallengeJson.nonce?.length}`,
+    );
+    const delGarbage = await fetch(`${core}/account`, {
+      method: "DELETE",
+      headers: { ...authW, "X-P2-Sensitive-Solution": "not.a.jwt" },
+    });
+    check("DELETE /account with malformed proof -> 403 (§6.6.3)", delGarbage.status === 403, `status=${delGarbage.status}`);
+    const delProof = await runFlow(base, {
+      jar: new CookieJar(),
+      username: WANDERER.username,
+      password: WANDERER.password,
+      state: "delete-proof",
+      nonce: delChallengeJson.nonce!,
+      prompt: "login",
+      maxAge: "0",
+    });
+    const delFinal = await fetch(`${core}/account`, {
+      method: "DELETE",
+      headers: { ...authW, "X-P2-Sensitive-Solution": delProof.idToken },
+    });
+    check(
+      "DELETE /account with valid re-auth proof -> 204, account gone",
+      delFinal.status === 204,
+      `status=${delFinal.status} body=${JSON.stringify(await delFinal.json().catch(() => null)).slice(0, 90)}`,
+    );
+
+    const deadHsat = await fetch(`${core}/sessions`, { headers: authW });
+    check("after deletion: every HSAT of the actor is revoked (401)", deadHsat.status === 401, `status=${deadHsat.status}`);
+
+    const redirW308 = await fetch(`${core}/idcert/actor/${wandererFid}`, { redirect: "manual" });
+    check(
+      "surviving SOURCE redirect answers 308 after deletion (§12.2, server's choice)",
+      redirW308.status === 308,
+      `status=${redirW308.status}`,
+    );
+    const locW = redirW308.headers.get("location") ?? "";
+    const followedW = await fetch(locW).catch(() => null);
+    check(
+      "308 Location serves the target actor's certificates on the target's route",
+      followedW !== null && followedW.status === 200 && locW.includes("idcert/actor/helena"),
+      `loc=${locW} status=${followedW?.status}`,
+    );
+
+    const helenaAfter = await fetch(`${core}/idcert/actor/${migHelenaFid}`, { redirect: "manual" });
+    check(
+      "redirects where the deleted actor was the TARGET are removed (helena back to 200)",
+      helenaAfter.status === 200,
+      `status=${helenaAfter.status}`,
+    );
+
+    const resGone = await fetch(`${core}/resource/wanderer-note.txt`);
+    check(
+      "RawR resources of the deleted actor are gone (ambiguous 404)",
+      resGone.status === 404,
+      `status=${resGone.status}`,
+    );
+
+    const authPageW = await jarFetch(
+      jarW,
+      `${base}/authorize?${new URLSearchParams({
+        response_type: "code",
+        client_id: CLIENT_ID,
+        redirect_uri: REDIRECT_URI,
+        scope: "openid",
+        code_challenge: pkcePair().challenge,
+        code_challenge_method: "S256",
+      }).toString()}`,
+    );
+    check(
+      "browser web session destroyed by the sweep: /authorize falls back to the login page",
+      authPageW.status === 302 && (authPageW.headers.get("location") ?? "").startsWith("/login"),
+      `status=${authPageW.status} loc=${authPageW.headers.get("location")}`,
+    );
+
+    // The 308 switch is persisted: a restart keeps answering 308 for the
+    // deleted source (deleted_accounts + redirects both live in cacophony.db).
+    killTree(childRestarted!);
+    childRestarted = spawn("npx", ["tsx", "src/index.ts"], {
+      cwd: join(import.meta.dirname, ".."),
+      detached: true,
+      env: {
+        ...process.env,
+        CACOPHONY_CONFIG: smokeToml,
+        CACOPHONY_DATA: dataDir,
+        CACOPHONY_PORT: String(port),
+        CACOPHONY_DEVICE_SWEEP_INTERVAL_S: "1",
+        CACOPHONY_DEVICE_GRACE_S: "2",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    childRestarted.stdout!.setEncoding("utf8");
+    childRestarted.stderr!.setEncoding("utf8");
+    await waitForServer(childRestarted);
+    const redirW308b = await fetch(`${core}/idcert/actor/${wandererFid}`, { redirect: "manual" });
+    check(
+      "the 308 switch survives a restart (deleted_accounts persisted, §12.2)",
+      redirW308b.status === 308,
+      `status=${redirW308b.status}`,
+    );
+
+    // A re-registered FID starts clean: simulate re-registration by inserting
+    // a fresh user row for the freed localpart, log in, and issue an initial
+    // ID-Cert — the issuance route must purge the stale 308 redirect and the
+    // deleted-account marker so the newcomer does not inherit them.
+    const reuseDb = new DatabaseSync(dbPath);
+    reuseDb
+      .prepare(
+        `INSERT INTO users (id, username, display_name, password, created_at, grants, upstream_iss, upstream_sub)
+         VALUES (?, ?, NULL, ?, ?, '{}', NULL, NULL)`,
+      )
+      .run(`u-smoke-reuse-${randomBytes(6).toString("hex")}`, WANDERER.username, JSON.stringify(await hashPassword("wanderer-pass-10")), Math.floor(Date.now() / 1000));
+    reuseDb.close();
+    const flowW2 = await runFlow(base, {
+      jar: new CookieJar(),
+      username: WANDERER.username,
+      password: "wanderer-pass-10",
+      state: "re-register",
+      clientHint: "smoke-reuse",
+    });
+    const authW2 = { Authorization: `Bearer ${flowW2.tokenJson["hsat"] as string}` };
+    const issueW2 = await fetch(`${core}/idcert`, {
+      method: "POST",
+      headers: { ...authW2, "Content-Type": "text/plain" },
+      body: (await generateCsr(wandererFid, "sess-wanderer-2")).csrPem,
+    });
+    const afterReuse = await fetch(`${core}/idcert/actor/${wandererFid}`, { redirect: "manual" });
+    const afterReuseJson = (await afterReuse.json().catch(() => null)) as Array<{ invalidatedAt?: string }> | null;
+    check(
+      "re-registered FID starts clean: stale 308 redirect + deleted marker purged, one live cert",
+      issueW2.status === 201 &&
+        afterReuse.status === 200 &&
+        Array.isArray(afterReuseJson) &&
+        afterReuseJson.filter((entry) => entry.invalidatedAt === undefined).length === 1,
+      `issue=${issueW2.status} redir=${afterReuse.status} certs=${Array.isArray(afterReuseJson) ? afterReuseJson.length : "?"}`,
     );
 
     // --- on-disk state (v0.6.0: one SQLite db, 0600) ---------------------------------

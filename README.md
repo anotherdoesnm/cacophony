@@ -19,10 +19,10 @@ roadmap; josata targets the same spec).
 The name: polyphony is many voices agreeing; cacophony is your own noise in
 the mix. Your home, your rules, your noise.
 
-> **Status: v0.7.2, milestone M1 done (+ six bugfix rounds) + the M2 slices +
-> the first M3 slice (§12.2.1 identity migration redirects):
-> outbound s2s federation, device authorization flow, SQLite metadata,
-> upstream external IdP mode.** Multi-account capable but still single-tenant
+> **Status: v0.8.0, milestone M1 done (+ six bugfix rounds) + the M2 slices +
+> the first two M3 slices (§12.2.1 identity migration redirects, §12.2
+> account deletion): outbound s2s federation, device authorization flow,
+> SQLite metadata, upstream external IdP mode.** Multi-account capable but still single-tenant
 > oriented, not audited, spec is a beta and will change. Do not feed it your
 > production identity yet.
 
@@ -290,7 +290,8 @@ data/                # 0700
 │                         # sessions (HSATs), foreign_sessions (FSAT hashes),
 │                         # device_grants, sensitive_nonces, resources,
 │                         # actor_certs (ID-Cert registry, v0.7.1),
-│                         # key_trials + completions (§4.6, v0.7.1), redirects
+│                         # key_trials + completions (§4.6, v0.7.1), redirects,
+│                         # deleted_accounts (§12.2 308 switch, v0.8.0)
 ├── identity.json          # server CA key (JWK) + server ID-Cert (0600)
 ├── oidc_key.json          # Ed25519 OP signing key for ID tokens (0600)
 ├── *.json.imported        # pre-0.6.0 JSON stores, kept after the one-shot import
@@ -337,7 +338,11 @@ must not force the other. Blob storage stays content-addressed.
   local key-trial completions, 307s on /idcert/actor/{source}, both
   confirmation orders, withdrawal by either side, §4.6 transparency;
   v0.7.1: the cert and trial registries persist across restarts and every
-  proof path demands a live, unexpired certificate). Still
+  proof path demands a live, unexpired certificate);
+  ~~account deletion (§12.2)~~ — **done in v0.8.0** (DELETE /account,
+  sensitive action, transactional sweep; surviving source-redirects answer
+  308, target-side redirects are dropped, resources/certs/sessions are
+  removed with the account, and a re-registered FID starts clean). Still
   open in M3: gateway events over the event-bus seam (spec §10 opcodes; MQTT
   upstream proposal pending — see polyphony discussions), RawR previews,
   §12.3 re-signing, §12.4 batches, §12.5/§12.7 export/import.
@@ -361,8 +366,31 @@ must not force the other. Blob storage stays content-addressed.
 - **Profiles**: §3.4 profile IDs have no routes in any implementation yet —
   tracked as an open question, not scheduled.
 
-## Design notes / known limitations (v0.7.2)
+## Design notes / known limitations (v0.8.0)
 
+- **v0.8.0 M3 slice: account deletion (spec §12.2).** The prose defines no
+  deletion API — only the consequence for §12.2.1 redirects ("After the
+  redirection source deletes their account, Server A MAY select to either
+  respond with 308 Permanent Redirect, or to remove the redirect entirely").
+  Cacophony implements `DELETE /.p2/core/v1/account` as a first-class core
+  route and answers **308**: a deleted source keeps pointing clients at the
+  migrated identity instead of dropping them into a 404. The route is ALWAYS
+  a sensitive action (§6.6: 401 challenge → `prompt=login&max_age=0` →
+  `X-P2-Sensitive-Solution`; 403 on any rejected proof). The sweep runs in ONE
+  SQLite transaction (v0.6.1 pattern; blob files are unlinked only after
+  COMMIT): the user row (the FID localpart is freed), every internal session,
+  every browser web session, every approved-but-unredeemed device grant, every
+  issued actor ID-Cert, every recorded §4.6 key-trial completion (the
+  challenge rows themselves are ownerless and simply expire), and all RawR
+  resources the actor owns (blob refcounts honored — content shared with
+  other owners survives). Redirect records where the deleted actor is the
+  TARGET are dropped: "Redirection targets MUST be valid actors". Where the
+  actor is the SOURCE, the record survives and a `deleted_accounts` marker
+  flips 307 → 308 (persisted, restart-proof). A re-registered FID starts
+  clean: the account-creation hook and the initial-issuance route purge the
+  stale marker + redirect, so a newcomer does not inherit the predecessor's
+  308 toward some third actor. 16 new smoke checks cover the whole lifecycle
+  including a restart mid-way and the re-registration purge.
 - **v0.7.2 bugfix round** (external review of v0.7.1, all regression-tested;
   209 checks kept green + 2 new):
   - **Supersession missed a case-variant session id.** The renewal route
@@ -417,8 +445,9 @@ must not force the other. Blob storage stays content-addressed.
   source's server — an FSAT from the §6.8 flow (exactly the challenge leg
   the prose sequence draws) or an HSAT for a local target. Active redirects
   answer 307 on GET /idcert/actor/{source} toward the target's route; after
-  account deletion the prose allows 308 or removal, but account deletion is
-  not implemented, so 307 stands while the record exists. Redirect records
+  account deletion the prose allows 308 or removal — since v0.8.0 deletion
+  exists and the surviving source redirect answers 308 (see the v0.8.0 slice
+  below). Redirect records
   persist in the `redirects` table (one row per source, one target each,
   both confirmation flags). 19 new smoke checks cover both confirmation
   orders, foreign AND local targets, the cross-instance 307 (following the

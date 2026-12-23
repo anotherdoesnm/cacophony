@@ -93,6 +93,12 @@ export class WebSessionStore {
     };
   }
 
+  /** Account deletion (§12.2, v0.8.0): log the deleting actor out of every
+   * browser. Returns the number of destroyed web sessions. */
+  deleteForFid(fid: string): number {
+    return Number(this.db.prepare("DELETE FROM web_sessions WHERE fid = ?").run(fid).changes);
+  }
+
   destroy(sid: string | undefined): boolean {
     if (!sid) return false;
     const result = this.db.prepare("DELETE FROM web_sessions WHERE sid = ?").run(sid);

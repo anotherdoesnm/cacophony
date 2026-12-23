@@ -99,7 +99,14 @@ async function verifyPassword(password: string, record: PasswordRecord): Promise
 export class UserStore {
   private readonly db: Store;
 
-  constructor(db: Store) {
+  /**
+   * `onUserCreated` fires after a user row is committed (password bootstrap
+   * AND upstream auto-provision). v0.8.0 wiring uses it to purge a stale
+   * §12.2.1 redirect + deleted-account marker for a FID that was deleted and
+   * is now re-registered — a fresh identity must not inherit the deleted
+   * predecessor's 308 redirect toward some third actor.
+   */
+  constructor(db: Store, private onUserCreated?: (username: string) => void) {
     this.db = db;
   }
 
@@ -159,6 +166,14 @@ export class UserStore {
     return ok ? user : null;
   }
 
+  /** Account deletion (§12.2, v0.8.0): remove the user row. The rest of the
+   * deletion sweep (sessions, certificates, resources, redirect handling) is
+   * orchestrated by the DELETE /account route. Returns true when a row was
+   * removed. */
+  deleteByUsername(username: string): boolean {
+    return Number(this.db.prepare("DELETE FROM users WHERE username = ?").run(username.toLowerCase()).changes) > 0;
+  }
+
   async createUser(
     username: string,
     password: string,
@@ -182,6 +197,7 @@ export class UserStore {
       ...(options.displayName ? { displayName: options.displayName } : {}),
     };
     this.insertUser(record);
+    this.onUserCreated?.(record.username);
     return record;
   }
 
@@ -214,6 +230,7 @@ export class UserStore {
       ...(options.displayName ? { displayName: options.displayName } : {}),
     };
     this.insertUser(record);
+    this.onUserCreated?.(record.username);
     return record;
   }
 

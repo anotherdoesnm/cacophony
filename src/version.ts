@@ -3,4 +3,4 @@
 // SPDX-License-Identifier: MPL-2.0
 
 /** Single source of truth for the released version (package.json keeps in sync). */
-export const VERSION = "0.7.2";
+export const VERSION = "0.8.0";

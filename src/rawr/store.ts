@@ -250,6 +250,38 @@ export class RawrStore {
     this.events.publish({ kind: "resource.modified", fid, rid });
   }
 
+  /** Account deletion (§12.2, v0.8.0): remove every resource ROW owned by the
+   * deleting actor. Pure SQL — blob FILES are NOT unlinked here, because the
+   * account route runs this inside a SQLite transaction and calls
+   * releaseBlobs() after COMMIT (a rollback must never lose referenced
+   * content). Publishes no events — the route owns the orchestration. */
+  deleteAllForFid(fid: string): { rids: string[]; blobs: string[] } {
+    const rows = this.db
+      .prepare("SELECT * FROM resources WHERE owner_fid = ?")
+      .all(fid) as Array<Record<string, unknown>>;
+    const removedRids: string[] = [];
+    const blobs = new Set<string>();
+    for (const row of rows) {
+      const meta = this.rowToMeta(row);
+      this.db.prepare("DELETE FROM resources WHERE rid = ?").run(meta.rid);
+      blobs.add(meta.sha256);
+      removedRids.push(meta.rid);
+    }
+    return { rids: removedRids, blobs: [...blobs] };
+  }
+
+  /** Post-commit companion of deleteAllForFid: unlink blobs whose last RID
+   * reference is gone (content shared with other owners survives). */
+  releaseBlobs(shas: string[]): void {
+    for (const sha256 of shas) {
+      const remaining = this.db.prepare("SELECT rid FROM resources WHERE sha256 = ? LIMIT 1").get(sha256);
+      if (remaining === undefined) {
+        const blobPath = join(this.blobsDir, sha256);
+        if (existsSync(blobPath)) unlinkSync(blobPath);
+      }
+    }
+  }
+
   delete(rid: string, fid: string): void {
     const row = this.db.prepare("SELECT * FROM resources WHERE rid = ? AND owner_fid = ?").get(rid, fid) as
       | Record<string, unknown>

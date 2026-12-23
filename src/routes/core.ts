@@ -16,6 +16,7 @@ import { parseFid, sameSessionId, type CacheableIDCert } from "../types.js";
 import type { SensitiveValidation } from "../oidc/sensitive.js";
 import { FederationClient, S2sError, type ForeignActorCert } from "../s2s/federation.js";
 import type { RedirectStore } from "../migration/redirects.js";
+import type { DeletedAccountStore } from "../migration/deleted.js";
 import { ActorCertStore, KeyTrialStore, certIsCurrentlyValid, type ActorCertRecord, type KeyTrialEntry } from "../idcert/registry.js";
 
 const CORE_BASE = "/.p2/core/v1";
@@ -118,6 +119,7 @@ export function coreRoute(
   keyTrials: KeyTrialStore,
   sensitive: SensitiveGate,
   redirects: RedirectStore,
+  deletedAccounts: DeletedAccountStore,
 ): Hono {
   const route = new Hono();
 
@@ -238,6 +240,14 @@ export function coreRoute(
         serial: issued.serial,
         sessionId: issued.dn.sessionId,
       });
+      // v0.8.0 §12.2: this FID identity is alive again — if the localpart was
+      // deleted (and re-registered) since, purge the deleted-account marker
+      // together with the stale §12.2.1 redirect so the newcomer does not
+      // inherit the predecessor's 308 toward some third actor.
+      if (deletedAccounts.has(issued.dn.fid)) {
+        deletedAccounts.purge(issued.dn.fid);
+        redirects.remove(issued.dn.fid);
+      }
       events.publish({
         kind: "idcert.issued",
         fid: auth.fid,
@@ -339,6 +349,11 @@ export function coreRoute(
     // authoritative for where information about this actor lives now.
     const redirect = redirects.get(fid);
     if (redirect?.sourceConfirmed && redirect.targetConfirmed) {
+      // §12.2.1 (v0.8.0): while the source actor is alive the prose mandates
+      // 307; after the source DELETED their account the server MAY choose
+      // 308 Permanent Redirect — Cacophony does (kept pointing at the new
+      // home beats a 404). The deleted-account marker is the switch.
+      const redirectStatus = deletedAccounts.has(fid) ? 308 : 307;
       const parsedTarget = parseFid(redirect.targetFid);
       if (parsedTarget) {
         // v0.7.1: discovery of the target's home server can FAIL (unreachable,
@@ -362,7 +377,7 @@ export function coreRoute(
         }
         const location = `${apiBase}v1/idcert/actor/${encodeURIComponent(redirect.targetFid)}`;
         events.publish({ kind: "migration.redirect.followed", fid, targetFid: redirect.targetFid });
-        return c.redirect(location, 307);
+        return c.redirect(location, redirectStatus);
       }
     }
     const certs = actorCerts.list(fid);

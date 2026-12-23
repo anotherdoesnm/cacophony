@@ -70,6 +70,7 @@ export class ActorCertStore {
   private readonly select: StatementSync;
   private readonly invalidateBySession: StatementSync;
   private readonly selectAll: StatementSync;
+  private readonly removeForFid: StatementSync;
 
   constructor(store: Store) {
     store.db.exec(`
@@ -91,6 +92,7 @@ export class ActorCertStore {
       "SELECT pem, serial, session_id, invalidated_at FROM actor_certs WHERE fid = ? ORDER BY id",
     );
     this.selectAll = store.db.prepare("SELECT fid, pem, serial, session_id, invalidated_at FROM actor_certs ORDER BY fid, id");
+    this.removeForFid = store.db.prepare("DELETE FROM actor_certs WHERE fid = ?");
     // §3.2: session id comparisons are case-insensitive — the CSR in a
     // renewal may present the bound session id in a different case than the
     // originally issued certificate (PUT /idcert accepts that via
@@ -130,6 +132,14 @@ export class ActorCertStore {
   invalidateLiveBySession(fid: string, sessionId: string): number {
     return Number(this.invalidateBySession.run(Math.floor(Date.now() / 1000), fid, sessionId).changes);
   }
+
+  /** Account deletion (§12.2, v0.8.0): the actor is gone, so every issued
+   * certificate is removed with the account — GET /idcert/actor/{fid} falls
+   * back to 404 (or a §12.2.1 308 when an active redirect survives deletion).
+   * Returns the number of removed rows. */
+  removeAllForFid(fid: string): number {
+    return Number(this.removeForFid.run(fid).changes);
+  }
 }
 
 export class KeyTrialStore {
@@ -140,6 +150,7 @@ export class KeyTrialStore {
   private readonly selectExpiredWithCompletions: StatementSync;
   private readonly selectRecorded: StatementSync;
   private readonly hasOutstanding: StatementSync;
+  private readonly removeForFid: StatementSync;
 
   constructor(store: Store) {
     store.db.exec(`
@@ -187,6 +198,7 @@ export class KeyTrialStore {
        WHERE expires >= ? AND NOT EXISTS (SELECT 1 FROM key_trial_completions WHERE trial = key_trials.trial)
        LIMIT 1`,
     );
+    this.removeForFid = store.db.prepare("DELETE FROM key_trial_completions WHERE fid = ?");
   }
 
   create(trial: string, expires: number): void {
@@ -215,6 +227,15 @@ export class KeyTrialStore {
     return (
       this.selectRecorded.get(presented.fid, presented.serialNumber, presented.signature, now) !== undefined
     );
+  }
+
+  /** Account deletion (§12.2, v0.8.0): remove the actor's recorded completions.
+   * A deleted FID may be re-registered by a new identity — stale completions
+   * attributed to the same FID must not pollute the newcomer's transparency
+   * registry or anchor proofs. The anonymous challenge rows themselves carry
+   * no owner and simply expire. Returns the number of removed completions. */
+  removeAllForFid(fid: string): number {
+    return Number(this.removeForFid.run(fid).changes);
   }
 
   /** §4.6 transparency: completions become public once the trial expired,

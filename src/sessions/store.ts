@@ -158,6 +158,13 @@ export class SessionStore {
     return true;
   }
 
+  /** Account deletion (§12.2, v0.8.0): drop every internal session of the
+   * deleting actor. No per-session events — a single account.deleted event
+   * covers the whole sweep. Returns the number of revoked sessions. */
+  revokeAllForFid(fid: string): number {
+    return Number(this.db.prepare("DELETE FROM sessions WHERE fid = ?").run(fid).changes);
+  }
+
   revokeById(fid: string, sessionId: string): boolean {
     // Session IDs compare case-insensitively (spec §3.2).
     const rows = this.db
