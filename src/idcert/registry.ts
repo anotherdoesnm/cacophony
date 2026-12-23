@@ -91,8 +91,14 @@ export class ActorCertStore {
       "SELECT pem, serial, session_id, invalidated_at FROM actor_certs WHERE fid = ? ORDER BY id",
     );
     this.selectAll = store.db.prepare("SELECT fid, pem, serial, session_id, invalidated_at FROM actor_certs ORDER BY fid, id");
+    // §3.2: session id comparisons are case-insensitive — the CSR in a
+    // renewal may present the bound session id in a different case than the
+    // originally issued certificate (PUT /idcert accepts that via
+    // sameSessionId), so the supersession match must be case-insensitive too.
+    // The session id charset is ASCII-only (PrintableString minus space),
+    // which is exactly what SQLite's LOWER() handles.
     this.invalidateBySession = store.db.prepare(
-      "UPDATE actor_certs SET invalidated_at = ? WHERE fid = ? AND session_id = ? AND invalidated_at IS NULL",
+      "UPDATE actor_certs SET invalidated_at = ? WHERE fid = ? AND LOWER(session_id) = LOWER(?) AND invalidated_at IS NULL",
     );
   }
 

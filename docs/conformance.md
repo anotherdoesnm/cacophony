@@ -4,7 +4,7 @@ SPDX-FileCopyrightText: 2026 Cacophony contributors
 SPDX-License-Identifier: MPL-2.0
 -->
 
-# Cacophony v0.7.1 — polyproto-core v1.0-beta.16 conformance audit
+# Cacophony v0.7.2 — polyproto-core v1.0-beta.16 conformance audit
 
 Audited against **beta.16** of the polyproto-core specification
 (polyproto.org, `docs/protocols/core.md` of the
@@ -51,7 +51,7 @@ Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 | Requirement | Status | Notes |
 | --- | --- | --- |
 | §3.1 FID regex `[a-z0-9._%+-]{1,160}@…(:port)?`, case-insensitive | **yes** | `FID_PATTERN`; FIDs lowercased at the edges. |
-| §3.2 session IDs are **PrintableStrings of 1–256 chars, no whitespace, case-insensitive comparisons** (beta.15 said IA5String/1–32) | **yes** | Strict X.680 printable charset minus space enforced in CSR validation and `isValidSessionId`; `uniqueIdentifier` RDN re-encoded as PrintableString in issued certs (openssl asn1parse confirms tag 19); all comparisons (collision, renewal match, revocation) are case-insensitive. **Drift:** the SDK still enforces IA5String/1–32 (`types/session_id.rs`) — we follow the prose. |
+| §3.2 session IDs are **PrintableStrings of 1–256 chars, no whitespace, case-insensitive comparisons** (beta.15 said IA5String/1–32) | **yes** | Strict X.680 printable charset minus space enforced in CSR validation and `isValidSessionId`; `uniqueIdentifier` RDN re-encoded as PrintableString in issued certs (openssl asn1parse confirms tag 19); all comparisons (collision, renewal match, revocation) are case-insensitive. **v0.7.2:** the §9.1 supersession UPDATE in `ActorCertStore.invalidateLiveBySession` matches `LOWER(session_id) = LOWER(?)` — a renewal CSR may present the bound session id in another case (accepted via `sameSessionId`), and the old cert must still be invalidated (two live certs per one case-insensitive session id violate §3.2). **Drift:** the SDK still enforces IA5String/1–32 (`types/session_id.rs`) — we follow the prose. |
 | §3.3 pDN rules (actor: DC… + uid=FID + CN=localpart + uniqueIdentifier=session id; home server: DC only) | **yes** | OIDs match polyproto-sdk; RDN order preserved from CSR. |
 | §3.4 Profile IDs (PID): `@<pid>:fid` syntax, `root` reserved, regex `[a-z0-9._%+-]{1,20}` | **no** [open] | No profile routes exist in the spec's API docs or any implementation yet; no naming collision with "persona" exists — beta.16 uses "profile" throughout. Tracked as an open question, not scheduled. |
 | §3.5 extension namespaces | **partial** | Core only; no extension registry yet. |
@@ -103,7 +103,7 @@ Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 
 | Requirement | Status | Notes |
 | --- | --- | --- |
-| §9.1 renewal = same session id + same keying material; not sensitive; no allowance reset | **yes** | SPKI byte-comparison; session id match is case-insensitive per §3.2. |
+| §9.1 renewal = same session id + same keying material; not sensitive; no allowance reset | **yes** | SPKI byte-comparison; session id match is case-insensitive per §3.2; since v0.7.2 the supersession of the previous cert is case-insensitive too (regression-tested: renewal with `SESS-HELENA-1` over `sess-helena-1` leaves exactly one live cert). |
 | §9.1 actor ID-Cert lifetime SHOULD ≤ 60 days | **yes** | Default `cert_validity_days = 60`. |
 | §9.2 early revocation of ID-Certs | **partial** | Session revocation works synchronously (§6.4.1); per-cert revocation as a sensitive action is M2. |
 | §9.6 CacheableIDCert: `idCertPem`, `invalidatedAt?`, `cacheNotValidBefore/After`, `cacheSignature` | **yes** (issuing + fetching) | Fetched foreign envelopes are verified: cacheSignature under the server key, serial/u64-string rules, window covering "now". Answers are cached until the origin-controlled `cacheNotValidAfter`, clamped by the certificate's own `notAfter` (v0.5.1) so an expired cert cannot be re-served from cache. |

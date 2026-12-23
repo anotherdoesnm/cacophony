@@ -439,7 +439,7 @@ async function main(): Promise<void> {
   const dataDir = mkdtempSync(join(tmpdir(), "cacophony-smoke-"));
   const dataDir2 = mkdtempSync(join(tmpdir(), "cacophony-smoke2-"));
   const dataDir3 = mkdtempSync(join(tmpdir(), "cacophony-smoke3-"));
-  console.log(`\ncacophony smoke test v0.7.1 (data: ${dataDir}, home-a: ${dataDir2}, upstream: ${dataDir3})\n`);
+  console.log(`\ncacophony smoke test v0.7.2 (data: ${dataDir}, home-a: ${dataDir2}, upstream: ${dataDir3})\n`);
 
   // Ports first: the main instance's [s2s.host_overrides] must point at the
   // home-a instance and the stub server, so their ports need to be known
@@ -2328,19 +2328,48 @@ async function main(): Promise<void> {
       migCompletionM.status === 200,
       `status=${migCompletionM.status}`,
     );
+    // v0.7.2 regression: the renewal CSR may present the bound session id in
+    // a DIFFERENT case (§3.2 comparisons are case-insensitive, and PUT /idcert
+    // accepts that via sameSessionId). The supersession UPDATE in
+    // ActorCertStore.invalidateLiveBySession must therefore match
+    // case-insensitively too — otherwise the old cert stays live and two live
+    // certificates share one (case-insensitive) session id.
     const migRenew2 = await fetch(`${core}/idcert`, {
       method: "PUT",
       headers: { ...auth, "Content-Type": "text/plain" },
-      body: (await generateCsr("helena@cacophony.test", "sess-helena-1", keys)).csrPem,
+      body: (await generateCsr("helena@cacophony.test", "SESS-HELENA-1", keys)).csrPem,
     });
     const migRenew2Json = (await migRenew2.json()) as { idCert?: string };
     check(
-      "second renewal mints a fresh serial and supersedes the old cert (200)",
+      "renewal with session id in another case is accepted (sameSessionId, 200)",
       migRenew2.status === 200 && typeof migRenew2Json.idCert === "string",
       `status=${migRenew2.status}`,
     );
     const migSerialCurrent = Number(
       BigInt(`0x${new X509Certificate(migRenew2Json.idCert!).serialNumber}`).toString(10),
+    );
+    check(
+      "renewed cert carries the CSR's session id casing",
+      new X509Certificate(migRenew2Json.idCert!).subject.includes("SESS-HELENA-1"),
+      "subject missing SESS-HELENA-1",
+    );
+    const caseRenewCerts = await fetch(`${core}/idcert/actor/helena@cacophony.test`);
+    const caseRenewJson = (await caseRenewCerts.json()) as Array<{ idCertPem?: string; invalidatedAt?: string }>;
+    const liveForSession = caseRenewJson.filter(
+      (entry) =>
+        entry.invalidatedAt === undefined &&
+        /sess-helena-1/i.test(new X509Certificate(entry.idCertPem!).subject),
+    );
+    const liveSerials = liveForSession.map((entry) =>
+      BigInt(`0x${new X509Certificate(entry.idCertPem!).serialNumber}`).toString(10),
+    );
+    const renewedSerialDec = BigInt(`0x${new X509Certificate(migRenew2Json.idCert!).serialNumber}`).toString(10);
+    check(
+      "case-variant renewal supersedes the old cert: exactly ONE live cert for the renewed session id (§3.2)",
+      caseRenewCerts.status === 200 &&
+        liveForSession.length === 1 &&
+        liveSerials[0] === renewedSerialDec,
+      `live for session=${liveForSession.length} serials=${liveSerials.join(",")} renewed=${renewedSerialDec}`,
     );
     const migStaleProof = await fetch(`${core}/migration/redirect`, {
       method: "POST",

@@ -19,7 +19,7 @@ roadmap; josata targets the same spec).
 The name: polyphony is many voices agreeing; cacophony is your own noise in
 the mix. Your home, your rules, your noise.
 
-> **Status: v0.7.1, milestone M1 done (+ five bugfix rounds) + the M2 slices +
+> **Status: v0.7.2, milestone M1 done (+ six bugfix rounds) + the M2 slices +
 > the first M3 slice (§12.2.1 identity migration redirects):
 > outbound s2s federation, device authorization flow, SQLite metadata,
 > upstream external IdP mode.** Multi-account capable but still single-tenant
@@ -361,8 +361,22 @@ must not force the other. Blob storage stays content-addressed.
 - **Profiles**: §3.4 profile IDs have no routes in any implementation yet —
   tracked as an open question, not scheduled.
 
-## Design notes / known limitations (v0.7.1)
+## Design notes / known limitations (v0.7.2)
 
+- **v0.7.2 bugfix round** (external review of v0.7.1, all regression-tested;
+  209 checks kept green + 2 new):
+  - **Supersession missed a case-variant session id.** The renewal route
+    (PUT /idcert) accepts a CSR presenting the bound session id in a
+    different case (§3.2 comparisons are case-insensitive), but
+    `ActorCertStore.invalidateLiveBySession` matched `session_id = ?` exactly
+    — the old certificate stayed live and two live certs ended up sharing one
+    case-insensitive session id. The supersession UPDATE now matches
+    `LOWER(session_id) = LOWER(?)` (the session id charset is ASCII-only, so
+    SQLite's LOWER is exact). Regression-tested: a renewal with
+    `SESS-HELENA-1` over a `sess-helena-1` cert leaves exactly ONE live cert
+    for that session id, and it is the renewed one.
+  - package-lock.json was left at 0.6.1 since the v0.6.2 round; now kept in
+    sync with package.json (0.7.2).
 - **v0.7.1 bugfix round** (external review of v0.7.0, all regression-tested;
   196 checks kept green + 13 new):
   - **Actor certificates and key trials were in-memory.** `actorCerts` and
