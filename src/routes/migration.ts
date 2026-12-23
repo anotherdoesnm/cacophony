@@ -11,23 +11,9 @@ import type { EventBus } from "../events/bus.js";
 import { parseFid } from "../types.js";
 import { RedirectStore } from "../migration/redirects.js";
 import { FederationClient, S2sError } from "../s2s/federation.js";
+import { ActorCertStore, KeyTrialStore, certIsCurrentlyValid } from "../idcert/registry.js";
 
 const CORE_BASE = "/.p2/core/v1";
-
-/** Local registry entry for the §4.6 transparency route (shared shape with
- * core.ts — the key-trial map the completion route records into). */
-interface KeyTrialEntry {
-  trial: string;
-  expires: number;
-  completions: Array<{ fid: string; serialNumber: number; signature: string }>;
-}
-
-interface ActorCertRecord {
-  pem: string;
-  serial: string;
-  sessionId: string;
-  invalidatedAt?: number;
-}
 
 /** Normalized X-P2-core-keytrial entry (OpenAPI models.KeyTrialCompleted). */
 interface PresentedTrial {
@@ -66,8 +52,8 @@ export function migrationRoute(
   redirects: RedirectStore,
   federation: FederationClient,
   events: EventBus,
-  actorCerts: Map<string, ActorCertRecord[]>,
-  keyTrials: Map<string, KeyTrialEntry>,
+  actorCerts: ActorCertStore,
+  keyTrials: KeyTrialStore,
 ): Hono {
   const route = new Hono();
 
@@ -109,23 +95,20 @@ export function migrationRoute(
    * underlying trial has not expired (§12.4.2: "If this point in time is
    * after the expiry timestamp of the completed key trial, another key trial
    * needs to be performed"). */
-  const recordedCompletion = (presented: PresentedTrial): boolean => {
-    const now = Math.floor(Date.now() / 1000);
-    for (const entry of keyTrials.values()) {
-      if (entry.expires < now) continue;
-      if (
-        entry.completions.some(
-          (completion) =>
-            completion.fid === presented.fid &&
-            completion.serialNumber === presented.serialNumber &&
-            completion.signature === presented.signature,
-        )
-      ) {
-        return true;
-      }
-    }
-    return false;
-  };
+  const recordedCompletion = (presented: PresentedTrial): boolean =>
+    keyTrials.hasRecordedCompletion(presented, Math.floor(Date.now() / 1000));
+
+  /** v0.7.1: a completion is a proof over a KEY, and the key only counts while
+   * the certificate carrying that serial is the actor's CURRENT live one —
+   * not invalidated (superseded by a renewal) and not expired. A proof over a
+   * stale or expired certificate must not move an identity. */
+  const liveCertWithSerial = (fid: string, serialNumber: number): boolean =>
+    actorCerts.list(fid).some(
+      (cert) =>
+        cert.invalidatedAt === undefined &&
+        certIsCurrentlyValid(cert.pem) &&
+        BigInt(`0x${cert.serial}`) === BigInt(serialNumber),
+    );
 
   /** §12.2.1: the actor requesting the redirect proves control of their
    * identity keys with a passed key trial over a CURRENTLY VALID ID-Cert.
@@ -134,7 +117,7 @@ export function migrationRoute(
    * require a trial over at least one live ID-Cert of the actor (flagged in
    * the conformance audit). */
   const hasValidLocalCert = (fid: string): boolean =>
-    (actorCerts.get(fid) ?? []).some((cert) => cert.invalidatedAt === undefined);
+    actorCerts.list(fid).some((cert) => cert.invalidatedAt === undefined && certIsCurrentlyValid(cert.pem));
 
   route.post(`${CORE_BASE}/migration/redirect`, requireAuth(sessions, foreignSessions), async (c) => {
     const auth = c.get("auth");
@@ -154,7 +137,11 @@ export function migrationRoute(
     // belong to THIS actor. Without at least one, a stolen HSAT alone would
     // be enough to move the identity.
     const presented = parseKeyTrialHeader(c.req.header("X-P2-core-keytrial"));
-    const valid = presented !== null && presented.every((entry) => entry.fid === auth.fid && recordedCompletion(entry));
+    const valid =
+      presented !== null &&
+      presented.every(
+        (entry) => entry.fid === auth.fid && recordedCompletion(entry) && liveCertWithSerial(entry.fid, entry.serialNumber),
+      );
     if (!valid) {
       return c.json(
         { error: "X-P2-core-keytrial must present server-recorded, unexpired key trial completions for your actor" },

@@ -16,6 +16,7 @@ import { parseFid, sameSessionId, type CacheableIDCert } from "../types.js";
 import type { SensitiveValidation } from "../oidc/sensitive.js";
 import { FederationClient, S2sError, type ForeignActorCert } from "../s2s/federation.js";
 import type { RedirectStore } from "../migration/redirects.js";
+import { ActorCertStore, KeyTrialStore, certIsCurrentlyValid, type ActorCertRecord, type KeyTrialEntry } from "../idcert/registry.js";
 
 const CORE_BASE = "/.p2/core/v1";
 
@@ -41,13 +42,6 @@ function asciiNonce(length: number): string {
   const bytes = new Uint8Array(length);
   crypto.getRandomValues(bytes);
   return Array.from(bytes, (b) => alphabet[b % alphabet.length]).join("");
-}
-
-interface ActorCertRecord {
-  pem: string;
-  serial: string;
-  sessionId: string;
-  invalidatedAt?: number;
 }
 
 /**
@@ -78,18 +72,9 @@ async function cacheableIdCert(
   };
 }
 
-/** Local registry entry for the §4.6 transparency route. */
-interface KeyTrialEntry {
-  trial: string;
-  expires: number;
-  completions: Array<{ fid: string; serialNumber: number; signature: string }>;
-}
-
-function pushCert(actorCerts: Map<string, ActorCertRecord[]>, fid: string, rec: ActorCertRecord): void {
-  const list = actorCerts.get(fid);
-  if (list) list.push(rec);
-  else actorCerts.set(fid, [rec]);
-}
+/** Local registry entry for the §4.6 transparency route (shared shape with
+ * migration.ts — re-exported from the persisted v0.7.1 store). */
+export type { KeyTrialEntry } from "../idcert/registry.js";
 
 /** The sensitive-action seam (spec §6.6): issue challenges and validate
  * X-P2-Sensitive-Solution ID tokens. Implemented in src/oidc/sensitive.ts. */
@@ -129,8 +114,8 @@ export function coreRoute(
   foreignSessions: ForeignSessionStore,
   federation: FederationClient,
   events: EventBus,
-  actorCerts: Map<string, ActorCertRecord[]>,
-  keyTrials: Map<string, KeyTrialEntry>,
+  actorCerts: ActorCertStore,
+  keyTrials: KeyTrialStore,
   sensitive: SensitiveGate,
   redirects: RedirectStore,
 ): Hono {
@@ -233,7 +218,7 @@ export function coreRoute(
       });
       // Session IDs MUST be unique per actor while in use (spec §3.2), compared
       // case-insensitively.
-      const liveCollision = (actorCerts.get(issued.dn.fid) ?? []).some(
+      const liveCollision = actorCerts.list(issued.dn.fid).some(
         (cert) => sameSessionId(cert.sessionId, issued.dn.sessionId) && cert.invalidatedAt === undefined,
       );
       if (liveCollision) {
@@ -248,7 +233,7 @@ export function coreRoute(
           return c.json({ error: "initial ID-Cert allowance already consumed" }, 401);
         }
       }
-      pushCert(actorCerts, issued.dn.fid, {
+      actorCerts.add(issued.dn.fid, {
         pem: issued.pem,
         serial: issued.serial,
         sessionId: issued.dn.sessionId,
@@ -318,12 +303,8 @@ export function coreRoute(
       }
       // Supersede the session's previous certificates: no two valid certs for
       // one session id may exist concurrently (spec §3.2).
-      for (const cert of actorCerts.get(issued.dn.fid) ?? []) {
-        if (sameSessionId(cert.sessionId, issued.dn.sessionId) && cert.invalidatedAt === undefined) {
-          cert.invalidatedAt = Math.floor(Date.now() / 1000);
-        }
-      }
-      pushCert(actorCerts, issued.dn.fid, {
+      actorCerts.invalidateLiveBySession(issued.dn.fid, issued.dn.sessionId);
+      actorCerts.add(issued.dn.fid, {
         pem: issued.pem,
         serial: issued.serial,
         sessionId: issued.dn.sessionId,
@@ -360,16 +341,31 @@ export function coreRoute(
     if (redirect?.sourceConfirmed && redirect.targetConfirmed) {
       const parsedTarget = parseFid(redirect.targetFid);
       if (parsedTarget) {
-        const apiBase =
-          parsedTarget.domain === config.server.domain
-            ? `${config.server.public_base_url.replace(/\/+$/, "")}/.p2/core/`
-            : await federation.apiBaseFor(parsedTarget.domain, parsedTarget.port);
+        // v0.7.1: discovery of the target's home server can FAIL (unreachable,
+        // malformed well-known). Without the guard this surfaced as a 500 —
+        // it is a target-side failure and answers 502 like every other s2s
+        // outage (spec §6.8 semantics: unreachable upstream != our error).
+        let apiBase: string;
+        try {
+          apiBase =
+            parsedTarget.domain === config.server.domain
+              ? `${config.server.public_base_url.replace(/\/+$/, "")}/.p2/core/`
+              : await federation.apiBaseFor(parsedTarget.domain, parsedTarget.port);
+        } catch (error) {
+          if (error instanceof S2sError) {
+            return c.json(
+              { error: `could not resolve the redirect target's home server ${parsedTarget.domain}: ${error.message}` },
+              502,
+            );
+          }
+          throw error;
+        }
         const location = `${apiBase}v1/idcert/actor/${encodeURIComponent(redirect.targetFid)}`;
         events.publish({ kind: "migration.redirect.followed", fid, targetFid: redirect.targetFid });
         return c.redirect(location, 307);
       }
     }
-    const certs = actorCerts.get(fid);
+    const certs = actorCerts.list(fid);
     if (!certs || certs.length === 0) {
       return c.json({ error: "no certificates known for this actor" }, 404);
     }
@@ -396,7 +392,7 @@ export function coreRoute(
       expires,
     };
     const trial = jcsSerialize(challenge);
-    keyTrials.set(trial, { trial, expires, completions: [] });
+    keyTrials.create(trial, expires);
     return c.json({ trial, expires: String(expires) });
   });
 
@@ -454,19 +450,23 @@ export function coreRoute(
     // is minted — the recorded completion is the artifact the actor
     // re-presents via the X-P2-core-keytrial header.
     if (parsedFid.domain === config.server.domain) {
-      const localCert = (actorCerts.get(fid) ?? []).find(
-        (cert) => cert.invalidatedAt === undefined && BigInt(`0x${cert.serial}`) === wantedSerial,
+      // v0.7.1: the certificate must not only be non-invalidated but also
+      // INSIDE its validity window — an expired cert proves nothing.
+      const localCert = actorCerts.list(fid).find(
+        (cert) =>
+          cert.invalidatedAt === undefined &&
+          certIsCurrentlyValid(cert.pem) &&
+          BigInt(`0x${cert.serial}`) === wantedSerial,
       );
       if (!localCert) {
         return c.json(
-          { error: "no valid, non-invalidated ID-Cert with this serial exists for this local actor" },
+          { error: "no valid, non-invalidated, unexpired ID-Cert with this serial exists for this local actor" },
           403,
         );
       }
       const localNow = Math.floor(Date.now() / 1000);
       let localMatched: KeyTrialEntry | null = null;
-      for (const entry of keyTrials.values()) {
-        if (entry.expires < localNow || entry.completions.length > 0) continue;
+      for (const entry of keyTrials.outstanding(localNow)) {
         const solved = nodeVerify(null, Buffer.from(entry.trial, "utf8"), new X509Certificate(localCert.pem).publicKey, signature);
         if (solved) {
           localMatched = entry;
@@ -479,7 +479,7 @@ export function coreRoute(
           403,
         );
       }
-      localMatched.completions.push({ fid, serialNumber: Number(wantedSerial), signature: toHex(signature) });
+      keyTrials.addCompletion(localMatched.trial, { fid, serialNumber: Number(wantedSerial), signature: toHex(signature) });
       events.publish({ kind: "keytrial.completed.local", fid, serialNumber: Number(wantedSerial) });
       return c.json({ trial: localMatched.trial, expires: String(localMatched.expires) }, 200);
     }
@@ -490,13 +490,7 @@ export function coreRoute(
     // Without this, any caller could point discovery + cert fetches at
     // arbitrary hosts (SSRF amplifier) with a single unauthenticated POST.
     const nowBeforeFetch = Math.floor(Date.now() / 1000);
-    let hasOutstandingTrial = false;
-    for (const entry of keyTrials.values()) {
-      if (entry.expires >= nowBeforeFetch && entry.completions.length === 0) {
-        hasOutstandingTrial = true;
-        break;
-      }
-    }
+    const hasOutstandingTrial = keyTrials.anyOutstanding(nowBeforeFetch);
     if (!hasOutstandingTrial) {
       return c.json(
         { error: "signature does not solve any outstanding, unexpired, still-unused challenge string" },
@@ -535,8 +529,7 @@ export function coreRoute(
     // completed trial is impossible because completed trials are skipped.
     const now = Math.floor(Date.now() / 1000);
     let matched: KeyTrialEntry | null = null;
-    for (const entry of keyTrials.values()) {
-      if (entry.expires < now || entry.completions.length > 0) continue;
+    for (const entry of keyTrials.outstanding(now)) {
       const solved = nodeVerify(null, Buffer.from(entry.trial, "utf8"), cert.cert.publicKey, signature);
       if (solved) {
         matched = entry;
@@ -554,7 +547,7 @@ export function coreRoute(
     // session.created event is published by ForeignSessionStore.createSession
     // itself — publishing it here as well duplicated the event.
     const minted = foreignSessions.createSession(fid, cert.sessionId, cert.serialDecimal);
-    matched.completions.push({ fid, serialNumber: Number(wantedSerial), signature: toHex(signature) });
+    keyTrials.addCompletion(matched.trial, { fid, serialNumber: Number(wantedSerial), signature: toHex(signature) });
     return c.json({ fsat: minted.token, session: minted.record }, 200);
   });
 
@@ -564,13 +557,10 @@ export function coreRoute(
     const fid = c.req.param("fid")!.toLowerCase();
     if (!parseFid(fid)) return c.json({ error: "malformed federation ID" }, 400);
     const now = Math.floor(Date.now() / 1000);
-    const result = [];
-    for (const entry of keyTrials.values()) {
-      if (entry.expires >= now) continue;
-      const completions = entry.completions.filter((completion) => completion.fid === fid);
-      if (completions.length === 0) continue;
-      result.push({ keyTrial: { trial: entry.trial, expires: String(entry.expires) }, keyTrialCompletion: completions });
-    }
+    const result = keyTrials.completedByFid(fid, now).map((entry) => ({
+      keyTrial: { trial: entry.trial, expires: String(entry.expires) },
+      keyTrialCompletion: entry.completions,
+    }));
     if (result.length === 0) return c.body(null, 204);
     return c.json(result);
   });

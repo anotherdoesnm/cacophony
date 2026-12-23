@@ -19,7 +19,7 @@ roadmap; josata targets the same spec).
 The name: polyphony is many voices agreeing; cacophony is your own noise in
 the mix. Your home, your rules, your noise.
 
-> **Status: v0.7.0, milestone M1 done (+ four bugfix rounds) + the M2 slices +
+> **Status: v0.7.1, milestone M1 done (+ five bugfix rounds) + the M2 slices +
 > the first M3 slice (§12.2.1 identity migration redirects):
 > outbound s2s federation, device authorization flow, SQLite metadata,
 > upstream external IdP mode.** Multi-account capable but still single-tenant
@@ -223,7 +223,7 @@ implemented yet).
 npm install
 cp cacophony.example.toml cacophony.toml   # edit domain/public_base_url/credentials
 npm run dev                                # serves http://127.0.0.1:8477
-npm run smoke                              # 196-check end-to-end beta.16 conformance test
+npm run smoke                              # 209-check end-to-end beta.16 conformance test
 ```
 
 Bootstrap the first account on an empty data dir:
@@ -288,7 +288,9 @@ Behind a TLS-terminating reverse proxy, set `secure_cookies = true` (or serve
 data/                # 0700
 ├── cacophony.db          # SQLite metadata (WAL, 0600): users, web_sessions,
 │                         # sessions (HSATs), foreign_sessions (FSAT hashes),
-│                         # device_grants, sensitive_nonces, resources
+│                         # device_grants, sensitive_nonces, resources,
+│                         # actor_certs (ID-Cert registry, v0.7.1),
+│                         # key_trials + completions (§4.6, v0.7.1), redirects
 ├── identity.json          # server CA key (JWK) + server ID-Cert (0600)
 ├── oidc_key.json          # Ed25519 OP signing key for ID tokens (0600)
 ├── *.json.imported        # pre-0.6.0 JSON stores, kept after the one-shot import
@@ -331,9 +333,11 @@ must not force the other. Blob storage stays content-addressed.
   SCIM may end up optional-for-whoever-wants-it rather than MUST; watch that
   issue.
 - **M3 (started in v0.7.0)**: ~~identity migration redirects (§12.2.1)~~ —
-  **done in v0.7.0** (dual source/target confirmation, local key-trial
-  completions, 307s on /idcert/actor/{source}, both confirmation orders,
-  withdrawal by either side, §4.6 transparency; 19 new smoke checks). Still
+  **done in v0.7.0, hardened in v0.7.1** (dual source/target confirmation,
+  local key-trial completions, 307s on /idcert/actor/{source}, both
+  confirmation orders, withdrawal by either side, §4.6 transparency;
+  v0.7.1: the cert and trial registries persist across restarts and every
+  proof path demands a live, unexpired certificate). Still
   open in M3: gateway events over the event-bus seam (spec §10 opcodes; MQTT
   upstream proposal pending — see polyphony discussions), RawR previews,
   §12.3 re-signing, §12.4 batches, §12.5/§12.7 export/import.
@@ -357,8 +361,35 @@ must not force the other. Blob storage stays content-addressed.
 - **Profiles**: §3.4 profile IDs have no routes in any implementation yet —
   tracked as an open question, not scheduled.
 
-## Design notes / known limitations (v0.7.0)
+## Design notes / known limitations (v0.7.1)
 
+- **v0.7.1 bugfix round** (external review of v0.7.0, all regression-tested;
+  196 checks kept green + 13 new):
+  - **Actor certificates and key trials were in-memory.** `actorCerts` and
+    `keyTrials` lived in Maps, so a restart 404ed `GET
+    /idcert/actor/{fid}` and wiped every recorded §4.6 completion — the
+    §12.2.1 migration legs (local `POST /session/auth` completion, the
+    `X-P2-core-keytrial` proof) stopped working until the actor re-issued.
+    Both registries now persist in cacophony.db (`actor_certs`,
+    `key_trials` + `key_trial_completions`; CREATE TABLE IF NOT EXISTS, no
+    versioned migration step). Regression-tested by restarting the server
+    mid-run: certs serve, a pre-restart completion still proves a redirect.
+  - **Proof paths accepted stale or expired keys.** `hasValidLocalCert`
+    (migration) and the local `POST /session/auth` completion checked only
+    `invalidatedAt`, not the certificate's validity window, and
+    `recordedCompletion` never verified the completion's serialNumber
+    against the actor's CURRENT live certificate — a superseded renewal or
+    an expired cert could pass as proof of key possession. All three paths
+    now require a live, unexpired certificate, and a presented completion
+    must carry the serialNumber of the currently live cert. Regression
+    tests: a recorded completion goes stale after a renewal (403), and a
+    genuinely expired cert (crafted with the real CA key, seeded into the
+    registry) completes nothing (403) and cannot be a migration target
+    (400).
+  - **`GET /idcert/actor/{source}` could 500.** The `apiBaseFor` discovery
+    of the redirect target's home server was unguarded — an unreachable
+    target now answers 502, like every other s2s outage. Regression-tested
+    by killing the target instance mid-run behind an active redirect.
 - **v0.7.0 M3 slice: identity migration redirects (spec §12.2.1).** The
   source leg (POST /migration/redirect) demands a server-RECORDED, unexpired
   local key-trial completion presented via X-P2-core-keytrial — POST

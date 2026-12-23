@@ -7,6 +7,7 @@ import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { loadConfig } from "./config.js";
 import { ensureServerIdentity } from "./idcert/ca.js";
+import { ActorCertStore, KeyTrialStore } from "./idcert/registry.js";
 import { SessionStore } from "./sessions/store.js";
 import { ForeignSessionStore } from "./sessions/foreign.js";
 import { FederationClient } from "./s2s/federation.js";
@@ -64,14 +65,12 @@ async function main(): Promise<void> {
     timeoutMs: config.s2s.timeout_ms,
     hostOverrides: new Map(Object.entries(config.s2s.host_overrides)),
   });
-  const actorCerts = new Map<
-    string,
-    Array<{ pem: string; serial: string; sessionId: string; invalidatedAt?: number }>
-  >();
-  const keyTrials = new Map<
-    string,
-    { trial: string; expires: number; completions: Array<{ fid: string; serialNumber: number; signature: string }> }
-  >();
+  // Locally issued actor ID-Certs (§6.7) and the §4.6 key-trial registry:
+  // persisted in cacophony.db since v0.7.1 — a restart used to lose both,
+  // which broke GET /idcert/actor/{fid} and the §12.2.1 migration legs until
+  // the actor re-issued.
+  const actorCerts = new ActorCertStore(store);
+  const keyTrials = new KeyTrialStore(store);
   const rawr = new RawrStore(
     store,
     dataDir,

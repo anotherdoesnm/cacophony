@@ -439,7 +439,7 @@ async function main(): Promise<void> {
   const dataDir = mkdtempSync(join(tmpdir(), "cacophony-smoke-"));
   const dataDir2 = mkdtempSync(join(tmpdir(), "cacophony-smoke2-"));
   const dataDir3 = mkdtempSync(join(tmpdir(), "cacophony-smoke3-"));
-  console.log(`\ncacophony smoke test v0.7.0 (data: ${dataDir}, home-a: ${dataDir2}, upstream: ${dataDir3})\n`);
+  console.log(`\ncacophony smoke test v0.7.1 (data: ${dataDir}, home-a: ${dataDir2}, upstream: ${dataDir3})\n`);
 
   // Ports first: the main instance's [s2s.host_overrides] must point at the
   // home-a instance and the stub server, so their ports need to be known
@@ -558,6 +558,9 @@ async function main(): Promise<void> {
   });
   child3.stdout!.setEncoding("utf8");
   child3.stderr!.setEncoding("utf8");
+  // v0.7.1: the main instance is RESTARTED mid-run (persistence regression
+  // block below) — the replacement process is tracked here for cleanup.
+  let childRestarted: ReturnType<typeof spawn> | null = null;
 
   try {
     const [mainPort, devPort, upstreamPort] = await Promise.all([
@@ -2306,8 +2309,152 @@ async function main(): Promise<void> {
       `status=${migRegistry.status} completions=${migLocalCompletions.length}`,
     );
 
-    // L) The redirect state is persisted in cacophony.db (and empty after the
-    //    cleanups above — one row per source, removed with the redirect).
+    // M) v0.7.1 regression: a recorded completion over a STALE serial must
+    //    stop counting as proof once that serial is superseded by a renewal —
+    //    the proof binds the key only while its certificate is the CURRENT
+    //    live one (not invalidated, not expired).
+    const migChalM = await fetch(`${core}/session/auth`);
+    const migTrialM = ((await migChalM.json()) as { trial?: string }).trial!;
+    const migSigM = Buffer.from(
+      await crypto.subtle.sign("Ed25519", keys.privateKey, Buffer.from(migTrialM, "utf8")),
+    ).toString("hex");
+    const migCompletionM = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signature: migSigM, fid: migHelenaFid, serialNumber: migSerial }),
+    });
+    check(
+      "stale-proof setup: local completion over the current cert serial (200)",
+      migCompletionM.status === 200,
+      `status=${migCompletionM.status}`,
+    );
+    const migRenew2 = await fetch(`${core}/idcert`, {
+      method: "PUT",
+      headers: { ...auth, "Content-Type": "text/plain" },
+      body: (await generateCsr("helena@cacophony.test", "sess-helena-1", keys)).csrPem,
+    });
+    const migRenew2Json = (await migRenew2.json()) as { idCert?: string };
+    check(
+      "second renewal mints a fresh serial and supersedes the old cert (200)",
+      migRenew2.status === 200 && typeof migRenew2Json.idCert === "string",
+      `status=${migRenew2.status}`,
+    );
+    const migSerialCurrent = Number(
+      BigInt(`0x${new X509Certificate(migRenew2Json.idCert!).serialNumber}`).toString(10),
+    );
+    const migStaleProof = await fetch(`${core}/migration/redirect`, {
+      method: "POST",
+      headers: {
+        ...auth,
+        "Content-Type": "text/plain",
+        "X-P2-core-keytrial": JSON.stringify([{ signature: migSigM, fid: migHelenaFid, serialNumber: migSerial }]),
+      },
+      body: malteFid,
+    });
+    check(
+      "recorded completion over a SUPERSEDED serial -> 403 (proof must bind the live cert, v0.7.1)",
+      migStaleProof.status === 403,
+      `status=${migStaleProof.status} body=${JSON.stringify(await migStaleProof.json().catch(() => null)).slice(0, 90)}`,
+    );
+    // Sanity: the same key over the CURRENT serial still proves the redirect.
+    const migChalM2 = await fetch(`${core}/session/auth`);
+    const migTrialM2 = ((await migChalM2.json()) as { trial?: string }).trial!;
+    const migSigM2 = Buffer.from(
+      await crypto.subtle.sign("Ed25519", keys.privateKey, Buffer.from(migTrialM2, "utf8")),
+    ).toString("hex");
+    const migCompletionM2 = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signature: migSigM2, fid: migHelenaFid, serialNumber: migSerialCurrent }),
+    });
+    const migFreshProof = await fetch(`${core}/migration/redirect`, {
+      method: "POST",
+      headers: {
+        ...auth,
+        "Content-Type": "text/plain",
+        "X-P2-core-keytrial": JSON.stringify([{ signature: migSigM2, fid: migHelenaFid, serialNumber: migSerialCurrent }]),
+      },
+      body: malteFid,
+    });
+    check(
+      "completion over the CURRENT serial still proves the redirect (202)",
+      migCompletionM2.status === 200 && migFreshProof.status === 202,
+      `completion=${migCompletionM2.status} proof=${migFreshProof.status}`,
+    );
+    const migFreshCleanup = await fetch(`${core}/migration/redirect?removeActorFid=${encodeURIComponent(malteFid)}`, {
+      method: "DELETE",
+      headers: auth,
+    });
+    check("fresh-serial redirect cleaned up (204)", migFreshCleanup.status === 204, `status=${migFreshCleanup.status}`);
+
+    // N) v0.7.1 regression: an EXPIRED certificate is not a live one. The
+    //    ghost cert is genuinely expired (crafted with the real CA key,
+    //    notBefore/notAfter in the past) and seeded straight into actor_certs.
+    const ghostFid = "ghost@cacophony.test";
+    const ghostKeys = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]))!;
+    const identityJson = JSON.parse(readFileSync(join(dataDir, "identity.json"), "utf8")) as { privateKeyJwk: JsonWebKey };
+    const caKey = await crypto.subtle.importKey("jwk", identityJson.privateKeyJwk, { name: "Ed25519" }, true, ["sign"]);
+    const GHOST_SERIAL = "7f3a9c01";
+    const ghostCert = await x509.X509CertificateGenerator.create({
+      serialNumber: GHOST_SERIAL,
+      subject: new x509.Name([
+        ...["cacophony", "test"].map((label) => ({ [OID_DC]: [{ ia5String: label }] })),
+        { [OID_UID]: [ghostFid] },
+        { [OID_CN]: ["ghost"] },
+        { [OID_SESSION]: ["ghost-sess-1"] },
+      ]),
+      issuer: new x509.Name(["cacophony", "test"].map((label) => ({ [OID_DC]: [{ ia5String: label }] }))),
+      publicKey: ghostKeys.publicKey,
+      signingKey: caKey,
+      notBefore: new Date(Date.now() - 2 * 86400 * 1000),
+      notAfter: new Date(Date.now() - 1 * 86400 * 1000),
+      extensions: [
+        new x509.BasicConstraintsExtension(false, undefined, true),
+        new x509.KeyUsagesExtension(x509.KeyUsageFlags.digitalSignature, true),
+      ],
+    });
+    const seedDb = new DatabaseSync(dbPath);
+    seedDb
+      .prepare("INSERT INTO actor_certs (fid, pem, serial, session_id, invalidated_at, created_at) VALUES (?, ?, ?, ?, NULL, ?)")
+      .run(ghostFid, ghostCert.toString("pem"), GHOST_SERIAL, "ghost-sess-1", Math.floor(Date.now() / 1000));
+    seedDb.close();
+    // The expired cert must not complete a key trial (403) ...
+    const ghostChal = await fetch(`${core}/session/auth`);
+    const ghostTrial = ((await ghostChal.json()) as { trial?: string }).trial!;
+    const ghostSig = Buffer.from(
+      await crypto.subtle.sign("Ed25519", ghostKeys.privateKey, Buffer.from(ghostTrial, "utf8")),
+    ).toString("hex");
+    const ghostCompletion = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signature: ghostSig, fid: ghostFid, serialNumber: Number(BigInt(`0x${GHOST_SERIAL}`).toString(10)) }),
+    });
+    check(
+      "EXPIRED ID-Cert cannot complete a local key trial (403, v0.7.1)",
+      ghostCompletion.status === 403,
+      `status=${ghostCompletion.status} body=${JSON.stringify(await ghostCompletion.json().catch(() => null)).slice(0, 90)}`,
+    );
+    // ... nor serve as a migration target on this server.
+    const migGhostTarget = await fetch(`${core}/migration/redirect`, {
+      method: "POST",
+      headers: {
+        ...auth,
+        "Content-Type": "text/plain",
+        "X-P2-core-keytrial": JSON.stringify([{ signature: migSigM2, fid: migHelenaFid, serialNumber: migSerialCurrent }]),
+      },
+      body: ghostFid,
+    });
+    check(
+      "actor with only an EXPIRED cert cannot be a migration target (400, v0.7.1)",
+      migGhostTarget.status === 400,
+      `status=${migGhostTarget.status} body=${JSON.stringify(await migGhostTarget.json().catch(() => null)).slice(0, 90)}`,
+    );
+    const seedCleanup = new DatabaseSync(dbPath);
+    seedCleanup.prepare("DELETE FROM actor_certs WHERE fid = ?").run(ghostFid);
+    seedCleanup.close();
+
+    // L) The redirect state is persisted in cacophony.db (empty again after
+    //    the M/N cleanups — one row per source, removed with the redirect).
     const migDb = new DatabaseSync(dbPath, { readOnly: true });
     const migRedirectRows = migDb.prepare("SELECT source_fid, target_fid FROM redirects").all() as Array<{ source_fid: string; target_fid: string }>;
     migDb.close();
@@ -2615,6 +2762,140 @@ async function main(): Promise<void> {
         bootPassword?.hash !== "bootstrap-pass-123",
       JSON.stringify(boot?.username),
     );
+
+    // --- v0.7.1: registries persist across restarts; an active redirect to a
+    //     dead home server answers 502 (not 500) -----------------------------
+    // A FRESH helena HSAT for this block (the one used earlier in the run was
+    // deliberately revoked in the §6.4.1 session-revocation section).
+    const persFlow = await runFlow(base, {
+      jar,
+      state: "v071-persist",
+      nonce: "v071-persist-nonce",
+      clientHint: "smoke-persist",
+    });
+    const persAuth = { Authorization: `Bearer ${persFlow.tokenJson["hsat"] as string}` };
+    // Establish an ACTIVE redirect toward homea while it is still running,
+    // then record one more completion — the restart-survival artifact.
+    const persChal = await fetch(`${core}/session/auth`);
+    const persTrial = ((await persChal.json()) as { trial?: string }).trial!;
+    const persSig = Buffer.from(
+      await crypto.subtle.sign("Ed25519", keys.privateKey, Buffer.from(persTrial, "utf8")),
+    ).toString("hex");
+    const persCompletion = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signature: persSig, fid: migHelenaFid, serialNumber: migSerialCurrent }),
+    });
+    const persRequest = await fetch(`${core}/migration/redirect`, {
+      method: "POST",
+      headers: {
+        ...persAuth,
+        "Content-Type": "text/plain",
+        "X-P2-core-keytrial": JSON.stringify([{ signature: persSig, fid: migHelenaFid, serialNumber: migSerialCurrent }]),
+      },
+      body: migTargetFid,
+    });
+    const persExtern = await fetch(
+      `${core}/redirect/extern?redirectSourceFid=${encodeURIComponent(migHelenaFid)}`,
+      { method: "POST", headers: { Authorization: `Bearer ${migFsat2}` } },
+    );
+    const pers307 = await fetch(`${core}/idcert/actor/${migHelenaFid}`, { redirect: "manual" });
+    check(
+      "active redirect toward homea re-established before the restart (307)",
+      persCompletion.status === 200 && persRequest.status === 202 && persExtern.status === 200 && pers307.status === 307,
+      `completion=${persCompletion.status} request=${persRequest.status} extern=${persExtern.status} redirect=${pers307.status}`,
+    );
+
+    const persChal2 = await fetch(`${core}/session/auth`);
+    const persTrial2 = ((await persChal2.json()) as { trial?: string }).trial!;
+    const persSig2 = Buffer.from(
+      await crypto.subtle.sign("Ed25519", keys.privateKey, Buffer.from(persTrial2, "utf8")),
+    ).toString("hex");
+    const persCompletion2 = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signature: persSig2, fid: migHelenaFid, serialNumber: migSerialCurrent }),
+    });
+    check(
+      "post-redirect key-trial completion recorded (restart artifact)",
+      persCompletion2.status === 200,
+      `status=${persCompletion2.status}`,
+    );
+
+    // The home-a instance goes down; the main instance restarts — in-memory
+    // federation caches are empty, cacophony.db is now authoritative.
+    killTree(child2);
+    killTree(child);
+    childRestarted = spawn("npx", ["tsx", "src/index.ts"], {
+      cwd: join(import.meta.dirname, ".."),
+      detached: true,
+      env: {
+        ...process.env,
+        CACOPHONY_CONFIG: smokeToml,
+        CACOPHONY_DATA: dataDir,
+        CACOPHONY_PORT: String(port),
+        CACOPHONY_DEVICE_SWEEP_INTERVAL_S: "1",
+        CACOPHONY_DEVICE_GRACE_S: "2",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    childRestarted.stdout!.setEncoding("utf8");
+    childRestarted.stderr!.setEncoding("utf8");
+    await waitForServer(childRestarted);
+
+    // Actor certificates survive the restart: the API serves exactly the rows
+    // persisted in cacophony.db (pre-v0.7.1 this route 404ed after a restart).
+    const persApiCerts = (await (await fetch(`${core}/idcert/actor/${malteFid}`)).json()) as Array<{ idCertPem?: string }>;
+    const persDb = new DatabaseSync(dbPath, { readOnly: true });
+    const persDbCerts = persDb.prepare("SELECT serial FROM actor_certs WHERE fid = ?").all(malteFid) as Array<{ serial: string }>;
+    persDb.close();
+    // node:crypto returns the serial as hex WITH a leading zero byte for
+    // positive integers with the high bit set; the stored value has none —
+    // compare as decimal integers instead of raw strings.
+    const persApiSerials = persApiCerts.map((entry) =>
+      BigInt(`0x${new X509Certificate(entry.idCertPem!).serialNumber}`).toString(10),
+    );
+    check(
+      "actor ID-Certs survive the restart (API serves the persisted rows, v0.7.1)",
+      Array.isArray(persApiCerts) && persApiCerts.length === persDbCerts.length && persDbCerts.every((row) => persApiSerials.includes(BigInt(`0x${row.serial}`).toString(10))),
+      `api=${persApiSerials.length} db=${persDbCerts.length}`,
+    );
+
+    // Active redirect + dead target home server: the 307 route must resolve
+    // the target's discovery — unreachable now, so 502 (pre-v0.7.1 this was a
+    // 500 from the unguarded apiBaseFor).
+    const persDead = await fetch(`${core}/idcert/actor/${migHelenaFid}`, { redirect: "manual" });
+    check(
+      "active redirect with an UNREACHABLE target home server -> 502, not 500 (v0.7.1)",
+      persDead.status === 502,
+      `status=${persDead.status} body=${JSON.stringify(await persDead.json().catch(() => null)).slice(0, 90)}`,
+    );
+
+    // The pre-restart recorded completion still proves the redirect — key
+    // trials persist now (pre-v0.7.1 the trial map was wiped by the restart).
+    // Local target: no network involved, so homea being down does not matter;
+    // re-pointing the redirect also deactivates the homea one, so the actor
+    // route falls through to the local certificates again.
+    const persReproof = await fetch(`${core}/migration/redirect`, {
+      method: "POST",
+      headers: {
+        ...persAuth,
+        "Content-Type": "text/plain",
+        "X-P2-core-keytrial": JSON.stringify([{ signature: persSig2, fid: migHelenaFid, serialNumber: migSerialCurrent }]),
+      },
+      body: malteFid,
+    });
+    const persFallthrough = await fetch(`${core}/idcert/actor/${migHelenaFid}`);
+    check(
+      "pre-restart key-trial completion still proves the redirect (202, v0.7.1)",
+      persReproof.status === 202 && persFallthrough.status === 200,
+      `reproof=${persReproof.status} fallthrough=${persFallthrough.status}`,
+    );
+    const persCleanup = await fetch(`${core}/migration/redirect?removeActorFid=${encodeURIComponent(malteFid)}`, {
+      method: "DELETE",
+      headers: persAuth,
+    });
+    check("post-restart redirect cleaned up (204)", persCleanup.status === 204, `status=${persCleanup.status}`);
 
     // --- v0.6.0: upstream external IdP mode (M2) -----------------------------------
     // A tiny RS256 OP stub + the upstream instance (confidential client):
@@ -3221,6 +3502,7 @@ async function main(): Promise<void> {
 
     console.log(`\nresult: ${passed} passed, ${failed} failed\n`);
     killTree(child);
+    if (childRestarted) killTree(childRestarted);
     killTree(child2);
     killTree(child3);
     (stubServer as HttpServer | null)?.close();
@@ -3228,6 +3510,7 @@ async function main(): Promise<void> {
     process.exit(failed > 0 ? 1 : 0);
   } finally {
     killTree(child);
+    if (childRestarted) killTree(childRestarted);
     killTree(child2);
     killTree(child3);
     (stubServer as HttpServer | null)?.close();
