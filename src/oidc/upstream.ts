@@ -9,7 +9,7 @@ import type { CacophonyConfig, UpstreamIdpConfig } from "../config.js";
 import type { UserStore } from "../auth/accounts.js";
 import { WebSessionStore, SESSION_COOKIE } from "../auth/websessions.js";
 import type { EventBus } from "../events/bus.js";
-import { parseJwt } from "./jwt.js";
+import { parseJwt, MAX_AGE_LEEWAY_S } from "./jwt.js";
 import { VERSION } from "../version.js";
 
 /**
@@ -472,12 +472,17 @@ export class UpstreamIdp {
     // v0.6.1: if this login was started to satisfy prompt=login / max_age,
     // the OP must actually have (re-)authenticated freshly. An OP-side SSO
     // reuse used to sail through and mint a fresh-looking local auth_time.
+    // v0.6.2: the max_age comparison grants MAX_AGE_LEEWAY_S — the OP's
+    // auth_time is a second-granular reading from a different host, so an
+    // authentication completed one second in the past must still satisfy
+    // max_age=0 (crossing a second boundary between the OP's token and
+    // this callback must not 400 a fresh login).
     if (login.requiredPrompt === "login" && !freshUpstreamAuth) {
       return badRequest(
         "The upstream IdP did not re-authenticate this user (prompt=login was requested) — the login was not completed. Start again at /login.",
       );
     }
-    if (login.requiredMaxAge !== undefined && now - authTime > login.requiredMaxAge) {
+    if (login.requiredMaxAge !== undefined && now - authTime > login.requiredMaxAge + MAX_AGE_LEEWAY_S) {
       return badRequest(
         `The upstream authentication is older than the requested max_age=${login.requiredMaxAge} — the login was not completed. Start again at /login.`,
       );
@@ -494,10 +499,16 @@ export class UpstreamIdp {
       // v0.6.1: prefer the preferred_username localpart, fall back to the
       // deterministic up-<hash> one when it is taken or invalid — a clash used
       // to 403 the very first login of the identity with no recourse.
+      // v0.6.2: gate auto-provision on the occupancy of the localpart ACTUALLY
+      // CHOSEN (preferred or fallback). The v0.6.1 gate tested the fallback
+      // even when a FREE preferred_username had been selected — an unrelated
+      // third-party account squatting the up-<hash> name 403ed a login whose
+      // chosen localpart was perfectly usable.
       let localpart = LOCALPART_PATTERN.test(candidate) ? candidate : "";
-      if (localpart === "" || this.users.findByUsername(localpart)) localpart = fallback;
-      const fallbackTaken = this.users.findByUsername(fallback) !== undefined;
-      if (this.cfg.provision === "auto" && !fallbackTaken) {
+      const preferredTaken = localpart !== "" && this.users.findByUsername(localpart) !== undefined;
+      if (localpart === "" || preferredTaken) localpart = fallback;
+      const chosenTaken = this.users.findByUsername(localpart) !== undefined;
+      if (this.cfg.provision === "auto" && !chosenTaken) {
         user = this.users.createUpstreamUser(localpart, iss, sub, {
           displayName: typeof claims["name"] === "string" ? claims["name"] : undefined,
         });
@@ -506,11 +517,11 @@ export class UpstreamIdp {
         // Show (iss, sub) so the operator can bind the account with the
         // `account bind-upstream` CLI — provision="existing" has no other
         // way to create the binding.
-        const reason = fallbackTaken
-          ? ` and the deterministic fallback <code>${escapeHtml(fallback)}</code> is also taken`
-          : this.cfg.provision === "auto" && this.users.findByUsername(localpart)
-            ? `; the username <code>${escapeHtml(localpart)}</code> is already taken`
-            : "";
+        const reason = chosenTaken
+          ? preferredTaken
+            ? `; the username <code>${escapeHtml(candidate)}</code> is already taken and the deterministic fallback <code>${escapeHtml(fallback)}</code> is also taken`
+            : ` and the deterministic fallback <code>${escapeHtml(fallback)}</code> is taken`
+          : "";
         return c.html(
           page(
             "No matching account",

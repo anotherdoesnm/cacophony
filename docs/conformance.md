@@ -4,7 +4,7 @@ SPDX-FileCopyrightText: 2026 Cacophony contributors
 SPDX-License-Identifier: MPL-2.0
 -->
 
-# Cacophony v0.6.1 — polyproto-core v1.0-beta.16 conformance audit
+# Cacophony v0.6.2 — polyproto-core v1.0-beta.16 conformance audit
 
 Audited against **beta.16** of the polyproto-core specification
 (polyproto.org, `docs/protocols/core.md` of the
@@ -25,9 +25,14 @@ mode** (confidential OIDC client toward a third-party OP), plus two hardening
 notes from the v0.5.1 review (s2s loopback dev-gated by default, periodic
 device-grant sweeper). v0.6.1 hardens the upstream-IdP mode from a third
 review round (browser-bound state, enforceable prompt=login/max_age, the
-transactional JSON→SQLite migration, the `account bind-upstream` CLI). Every
+transactional JSON→SQLite migration, the `account bind-upstream` CLI). v0.6.2
+fixes that round's regression — the max_age comparisons were second-strict
+(auth_time is second-granular), so a login finished one second in the past
+failed max_age=0; every comparison now grants a 5 s leeway — and corrects
+the upstream auto-provision occupancy check to the localpart actually
+chosen. Every
 new behavior is covered by the smoke suite
-(now 172 checks, including a full cross-instance key trial, the §6.10 device
+(now 177 checks, including a full cross-instance key trial, the §6.10 device
 flow through to a device ID-Cert, and the upstream-IdP browser login).
 
 Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
@@ -84,7 +89,7 @@ Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 | §6.4.1 session record fields; pending until initial ID-Cert; committed before token delivery; rejected ID-CSRs don't consume the allowance; revocation synchronous | **yes** | Same wire keys as the beta.13 OpenAPI models; camelCase; `sessionId`/`idCertSerial` null while pending (prose-accurate). |
 | §6.5 account creation via OIDC+SCIM | **partial** | Embedded-IdP path: bootstrap admin / pre-seeded users; upstream-IdP path: auto-provision on first login from (iss, sub) + `preferred_username` (`provision = "auto"`, default) or pre-bound accounts only (`provision = "existing"`); no self-service registration (SCIM, M2). |
 | §6.6 sensitive actions: 401 `{type: "sensitive_action_required", nonce, max_auth_age: 120}`; nonce 32–64 printable-no-space, unique forever, stored server-side | **yes** | The `sensitive_nonces` table in `data/cacophony.db` keeps every nonce (consumed or not) forever, per §6.6.1; uniqueness checked at issuance. |
-| §6.6.2 client behavior: re-auth with `prompt=login`, `max_age=0`, `nonce`, `scope=openid` | **yes** | All four parameters supported and exercised in the smoke test (prompt=login forces re-authentication and refreshes `auth_time`; max_age honored). v0.6.1: in upstream-IdP mode these requirements are actually enforceable — `prompt`/`max_age` are forwarded to the OP on the authorize redirect, the web session stores the UPSTREAM `auth_time` (an OP SSO reuse does not refresh it), the fresh-auth proof cookie is only set for a fresh upstream authentication (≤ 120 s), and a login that was supposed to re-authenticate but did not is refused; `/authorize` re-checks max_age even when the proof cookie is presented. |
+| §6.6.2 client behavior: re-auth with `prompt=login`, `max_age=0`, `nonce`, `scope=openid` | **yes** | All four parameters supported and exercised in the smoke test (prompt=login forces re-authentication and refreshes `auth_time`; max_age honored). v0.6.1: in upstream-IdP mode these requirements are actually enforceable — `prompt`/`max_age` are forwarded to the OP on the authorize redirect, the web session stores the UPSTREAM `auth_time` (an OP SSO reuse does not refresh it), the fresh-auth proof cookie is only set for a fresh upstream authentication (≤ 120 s), and a login that was supposed to re-authenticate but did not is refused; `/authorize` re-checks max_age even when the proof cookie is presented. v0.6.2: every max_age comparison (interactive `/authorize`, `prompt=none`, upstream callback) grants a 5 s leeway — `auth_time` is second-granular, so a login completed one second in the past must still satisfy `max_age=0` (regression-tested with a delayed authorize and an upstream callback with `auth_time=now-1`). |
 | §6.6.3 validation: signature under JWKS, iss, aud (exactly the client id, additional audiences rejected), sub == session subject, nonce single-use + unexpired + matching, auth_time present and `now − auth_time ≤ max_auth_age`, exp | **yes** | Implemented in full; any failure → 403 (a JSON-null JWT header is a malformed proof → 403, regression-tested); the nonce is consumed before performing the action; failed proofs do **not** burn the nonce. **Deviation:** aud is the *public client's* client_id (the home server and OP are the same process in the embedded deployment — there is no separate "home server's OIDC client ID" toward itself). |
 | §6.7 witnessed login: HSAT after exchange; one initial ID-Cert per HSAT; additional issuance = sensitive action; same-key renewal not sensitive | **yes** | Renewal per §9.1. |
 | §6.8 foreign server authentication (GET /session/auth → challenge; POST completion → FSAT) | **yes** | GET implemented exactly; POST now completes the full §6.8 flow: outbound fetch + verification of the actor's ID-Cert chain from their home server (§5.2 discovery, §9.6 cache envelopes, §9.7.1 freshness — invalidated and stale-window entries are dropped, fail closed), Ed25519 signature check over the challenge string, FSAT minted (stored hashed) and returned as `{fsat, session}`. Local FIDs still answer 400 (they belong to the witnessed OIDC flow, §6.7). Unreachable home server → 502; verification failure → 403. Foreign actors cannot receive ID-Certs here (403 — spec §6.8/§12: home server's exclusive job). v0.5.1 hardening: every body field is type-validated (non-string `fid` etc. → 400, was a 500), and no outbound request is made unless at least one unexpired, still-unused key trial is outstanding — a POST naming an arbitrary foreign FID without a trial no longer triggers discovery + cert fetches (SSRF-amplifier gate, smoke-verified against a request-counting stub). |
@@ -184,7 +189,7 @@ profile routes — milestones M2/M3; see README for the plan. (`/device/authoriz
 and `/device/token` are implemented — see the §6.10 row.)
 
 stimmgabel (the ecosystem conformance test suite) is not published yet —
-`npm run smoke` (172 checks) remains the executable conformance control, plus
+`npm run smoke` (177 checks) remains the executable conformance control, plus
 `scripts/openssl_check.ts` for DER-level inspection of issued certificates.
 The M2 slice is smoke-tested across two live cacophony instances (the actor's
 home server issues the real cert; the authenticating server fetches and

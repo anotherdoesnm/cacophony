@@ -19,7 +19,7 @@ import type { EventBus } from "../events/bus.js";
 import type { OidcSigningKey } from "./keys.js";
 import { exportPublicJwk, jwksDocument } from "./keys.js";
 import { AuthCodeStore, parseScope } from "./codes.js";
-import { signIdToken, pkceChallengeFromVerifier, isPkceVerifierShape } from "./jwt.js";
+import { signIdToken, pkceChallengeFromVerifier, isPkceVerifierShape, MAX_AGE_LEEWAY_S } from "./jwt.js";
 import type { UpstreamIdp } from "./upstream.js";
 import { UpstreamError } from "./upstream.js";
 import { randomBytes } from "node:crypto";
@@ -408,11 +408,14 @@ export function oidcProvider(deps: OidcDependencies): Hono {
     // prompt=none: no interaction allowed (OIDC Core §3.1.2.1) — including
     // refreshing an authentication that max_age considers too old: the error
     // must be reported back to the redirect_uri, never a /login redirect.
+    // v0.6.2: the max_age comparison grants MAX_AGE_LEEWAY_S — auth_time is a
+    // second-granular reading, so an auth completed one second ago must still
+    // satisfy max_age=0 (second-boundary crossing, not staleness).
     if (params.prompt === "none") {
       if (!webSession) {
         return c.redirect(errorRedirect(params.redirectUri, "login_required", "no browser session", params.state));
       }
-      if (params.maxAge !== undefined && nowSec() - webSession.authTime > params.maxAge) {
+      if (params.maxAge !== undefined && nowSec() - webSession.authTime > params.maxAge + MAX_AGE_LEEWAY_S) {
         return c.redirect(errorRedirect(params.redirectUri, "login_required", "authentication is older than max_age", params.state));
       }
       const user = users.findById(webSession.userId);
@@ -429,9 +432,13 @@ export function oidcProvider(deps: OidcDependencies): Hono {
     // still considers the session's authentication stale (an upstream OP SSO
     // reuse with an old auth_time no longer sets the marker, and even if one
     // is presented) the login requirement stands.
+    // v0.6.2: the max_age comparison grants MAX_AGE_LEEWAY_S of leeway — a
+    // login completed in the PREVIOUS second must not be rejected as stale
+    // (that regression bounced the just-re-authenticated browser of the
+    // sensitive-action flow, prompt=login&max_age=0, straight back to /login).
     const cookies = parseCookies(c.req.header("Cookie"));
     const maxAgeStale =
-      params.maxAge !== undefined && (!webSession || nowSec() - webSession.authTime > params.maxAge);
+      params.maxAge !== undefined && (!webSession || nowSec() - webSession.authTime > params.maxAge + MAX_AGE_LEEWAY_S);
     const reauthenticated = cookies[REAUTH_COOKIE] === "1" && !maxAgeStale;
     if (reauthenticated) {
       // Consume the marker so the NEXT prompt=login re-prompts.

@@ -19,7 +19,7 @@ roadmap; josata targets the same spec).
 The name: polyphony is many voices agreeing; cacophony is your own noise in
 the mix. Your home, your rules, your noise.
 
-> **Status: v0.6.1, milestone M1 done (+ three bugfix rounds) + the M2 slices:
+> **Status: v0.6.2, milestone M1 done (+ four bugfix rounds) + the M2 slices:
 > outbound s2s federation, device authorization flow, SQLite metadata,
 > upstream external IdP mode.** Multi-account capable but still single-tenant
 > oriented, not audited, spec is a beta and will change. Do not feed it your
@@ -140,7 +140,7 @@ the RFC 8628 grant at `/token` (spec: "a custom device authorization flow is
 used") — but the standard `device_authorization_endpoint` discovery field
 points clients at `/.p2/core/v1/device/authorize`.
 
-## Upstream external IdP login in one minute (M2, v0.6.0; hardened v0.6.1)
+## Upstream external IdP login in one minute (M2, v0.6.0; hardened v0.6.1, v0.6.2)
 
 ```text
 the operator wants a REAL IdP (Keycloak, Authelia, …) for human logins
@@ -188,7 +188,7 @@ npm start -- account bind-upstream alice https://idp.example.com <sub>
 npm install
 cp cacophony.example.toml cacophony.toml   # edit domain/public_base_url/credentials
 npm run dev                                # serves http://127.0.0.1:8477
-npm run smoke                              # 172-check end-to-end beta.16 conformance test
+npm run smoke                              # 177-check end-to-end beta.16 conformance test
 ```
 
 Bootstrap the first account on an empty data dir:
@@ -318,8 +318,30 @@ must not force the other. Blob storage stays content-addressed.
 - **Profiles**: §3.4 profile IDs have no routes in any implementation yet —
   tracked as an open question, not scheduled.
 
-## Design notes / known limitations (v0.6.1)
+## Design notes / known limitations (v0.6.2)
 
+- **v0.6.2 bugfix round** (external review of v0.6.1, all regression-tested;
+  172 checks kept green + 5 new):
+  - **`max_age=0` was second-strict.** `auth_time` is a second-granularity
+    wall-clock reading, so a password login finished in the PREVIOUS second
+    already counted as stale: `/authorize` ignored the REAUTH proof cookie and
+    bounced the just-authenticated browser (the sensitive-action flow,
+    `prompt=login&max_age=0`) back to `/login`; in upstream mode the callback
+    400ed a fresh login whose OP `auth_time` was one second in the past. Every
+    `max_age` comparison (interactive `/authorize`, `prompt=none`, upstream
+    callback) now grants a 5 s leeway (`MAX_AGE_LEEWAY_S`) — enough for the
+    second tick plus cross-host clock skew, far below any real staleness
+    threshold (the prompt=login proof window stays 60 s, the OP freshness
+    window 120 s). Regression-tested with a 1.2 s-delayed authorize, a
+    `prompt=none` with `auth_time=now-1`, and an upstream callback with
+    `auth_time=now-1` under `max_age=0`.
+  - **Upstream auto-provision gated on the wrong username.** The availability
+    check tested the deterministic `up-<hash>` FALLBACK even when a FREE
+    `preferred_username` had been selected — an unrelated third-party account
+    that happened to squat the fallback name 403ed a login whose chosen
+    localpart was perfectly usable. Auto-provision now tests the occupancy of
+    the localpart ACTUALLY chosen; the 403 page names both when both are
+    taken.
 - **v0.6.1 bugfix round** (external review of v0.6.0, all regression-tested;
   160 checks kept green + 12 new):
   - **Login CSRF in upstream mode was possible.** `state` lived only in a

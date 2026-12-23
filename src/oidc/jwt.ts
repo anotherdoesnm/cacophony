@@ -5,6 +5,16 @@
 import { createHash } from "node:crypto";
 import type { OidcSigningKey } from "./keys.js";
 
+/** Leeway applied to every max_age freshness comparison (OIDC Core §3.1.2.1),
+ * in seconds. `auth_time` values are second-granular wall-clock readings taken
+ * on different hosts (the OP or the password login and this server), so a
+ * login completed one second in the past must still satisfy max_age=0 —
+ * without it v0.6.1 was second-strict: a fresh password login finished in
+ * the previous second already counted as stale, the REAUTH proof was ignored
+ * and the sensitive-action flow (prompt=login&max_age=0) bounced back to
+ * /login or 400ed at the upstream callback (v0.6.2 fix). */
+export const MAX_AGE_LEEWAY_S = 5;
+
 export interface IdTokenClaims {
   iss: string;
   sub: string;

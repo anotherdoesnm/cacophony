@@ -434,7 +434,7 @@ async function main(): Promise<void> {
   const dataDir = mkdtempSync(join(tmpdir(), "cacophony-smoke-"));
   const dataDir2 = mkdtempSync(join(tmpdir(), "cacophony-smoke2-"));
   const dataDir3 = mkdtempSync(join(tmpdir(), "cacophony-smoke3-"));
-  console.log(`\ncacophony smoke test v0.6.1 (data: ${dataDir}, home-a: ${dataDir2}, upstream: ${dataDir3})\n`);
+  console.log(`\ncacophony smoke test v0.6.2 (data: ${dataDir}, home-a: ${dataDir2}, upstream: ${dataDir3})\n`);
 
   // Ports first: the main instance's [s2s.host_overrides] must point at the
   // home-a instance and the stub server, so their ports need to be known
@@ -1023,6 +1023,10 @@ async function main(): Promise<void> {
     check("consent remembered: second authorize skips the consent page", remembered.sawConsent === false && remembered.reLogin === false);
 
     // --- v0.3.1 regression: prompt=none + stale max_age -> login_required redirect --
+    // v0.6.2: the max_age comparison grants MAX_AGE_LEEWAY_S (5 s) for
+    // second-granularity auth_time, so the session must be aged BEYOND the
+    // leeway before this staleness assertion means anything.
+    await sleep(5600);
     const staleNoneParams = new URLSearchParams({
       response_type: "code",
       client_id: CLIENT_ID,
@@ -1041,6 +1045,70 @@ async function main(): Promise<void> {
         staleNoneLoc.startsWith(REDIRECT_URI) &&
         new URL(staleNoneLoc).searchParams.get("error") === "login_required",
       staleNoneLoc,
+    );
+
+    // --- v0.6.2 regression: max_age=0 is not second-strict --------------------------
+    // auth_time has SECOND granularity, so a password login completed in the
+    // previous second must still satisfy max_age=0: v0.6.1 treated crossing a
+    // second boundary between POST /login and GET /authorize as staleness and
+    // bounced the just-authenticated browser (the sensitive-action flow,
+    // prompt=login&max_age=0) straight back to /login.
+    const leewayJar = new CookieJar();
+    const leewayNext = `/authorize?${new URLSearchParams({
+      response_type: "code",
+      client_id: CLIENT_ID,
+      redirect_uri: REDIRECT_URI,
+      scope: "openid profile",
+      code_challenge: pkcePair().challenge,
+      code_challenge_method: "S256",
+      prompt: "login",
+      max_age: "0",
+      state: "leeway-1",
+    }).toString()}`;
+    const leewayFormHtml = await (await jarFetch(leewayJar, `${base}/login?next=${encodeURIComponent(leewayNext)}`)).text();
+    const leewayLogin = await jarFetch(leewayJar, `${base}/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        username: HELENA.username,
+        password: HELENA.password,
+        csrf: hiddenValue(leewayFormHtml, "csrf"),
+        next: hiddenValue(leewayFormHtml, "next"),
+      }).toString(),
+    });
+    check(
+      "v0.6.2 setup: fresh login POST -> 302 to the /authorize continuation",
+      leewayLogin.status === 302 && (leewayLogin.headers.get("location") ?? "") === leewayNext,
+      `status=${leewayLogin.status} loc=${leewayLogin.headers.get("location") ?? ""}`,
+    );
+    await sleep(1200); // cross the second boundary: auth_time is 1-2 s in the past
+    const leewayAuthorize = await jarFetch(leewayJar, `${base}${leewayNext}`);
+    const leewayLoc = leewayAuthorize.headers.get("location") ?? "";
+    check(
+      "v0.6.2: prompt=login + max_age=0 with a 1.2 s-old login issues the code (no /login bounce)",
+      leewayAuthorize.status === 302 &&
+        leewayLoc.startsWith(REDIRECT_URI) &&
+        (new URL(leewayLoc).searchParams.get("code") ?? "") !== "",
+      `status=${leewayAuthorize.status} loc=${leewayLoc.slice(0, 60)}`,
+    );
+    const leewayNone = await jarFetch(leewayJar, `${base}/authorize?${new URLSearchParams({
+      response_type: "code",
+      client_id: CLIENT_ID,
+      redirect_uri: REDIRECT_URI,
+      scope: "openid profile",
+      code_challenge: pkcePair().challenge,
+      code_challenge_method: "S256",
+      prompt: "none",
+      max_age: "0",
+      state: "leeway-2",
+    }).toString()}`);
+    const leewayNoneLoc = leewayNone.headers.get("location") ?? "";
+    check(
+      "v0.6.2: prompt=none + max_age=0 with auth_time=now-1 -> code, not login_required",
+      leewayNone.status === 302 &&
+        leewayNoneLoc.startsWith(REDIRECT_URI) &&
+        (new URL(leewayNoneLoc).searchParams.get("code") ?? "") !== "",
+      `status=${leewayNone.status} loc=${leewayNoneLoc.slice(0, 60)}`,
     );
 
     // --- initial ID-Cert issuance (spec §6.7) ---------------------------------------
@@ -2617,6 +2685,47 @@ async function main(): Promise<void> {
         upFallbackUser !== undefined &&
         /^up-[0-9a-f]{12}$/.test(upFallbackUser.username),
       `status=${upFallbackCallback.status} user=${JSON.stringify(upFallbackUser ?? null)}`,
+    );
+
+    // j2) v0.6.2: the max_age leeway applies at the upstream callback too —
+    //     a login whose OP auth_time is ONE second in the past (auth_time is
+    //     second-granular) must complete even when the /authorize continuation
+    //     demanded max_age=0: v0.6.1 400ed it for crossing the second boundary.
+    const upLeewayLogin = await fetch(
+      `${upstreamBase}/login?next=${encodeURIComponent(
+        `/authorize?response_type=code&client_id=cacophony-web&redirect_uri=${encodeURIComponent("http://127.0.0.1/callback")}&scope=openid&code_challenge=${pkcePair().challenge}&code_challenge_method=S256&prompt=login&max_age=0&state=up-leeway`,
+      )}`,
+      { redirect: "manual" },
+    );
+    const upLeewayCookie = (upLeewayLogin.headers.getSetCookie?.() ?? [])
+      .map((cookie: string) => cookie.split(";")[0]!)
+      .find((cookie) => cookie.startsWith("cacophony_xstate=")) ?? "";
+    const upLeewayOp = await fetch(`${upLeewayLogin.headers.get("location") ?? ""}&stale_auth_time=1`, {
+      redirect: "manual",
+    });
+    const upLeewayCallback = await fetch(upLeewayOp.headers.get("location") ?? "", {
+      redirect: "manual",
+      headers: { Cookie: upLeewayCookie },
+    });
+    const upLeewayCookies = (upLeewayCallback.headers.getSetCookie?.() ?? []).map((cookie: string) => cookie.split(";")[0]!);
+    const upLeewayNextLoc = upLeewayCallback.headers.get("location") ?? "";
+    check(
+      "upstream mode: callback with auth_time=now-1 + max_age=0 continuation completes (no 400)",
+      upLeewayCallback.status === 302 && upLeewayNextLoc.startsWith("/authorize?"),
+      `status=${upLeewayCallback.status}`,
+    );
+    // Follow the continuation with the session + proof cookies: the
+    // one-second-old auth satisfies prompt=login & max_age=0 (consent page,
+    // never a /login bounce).
+    const upLeewayCont = await fetch(`${upstreamBase}${upLeewayNextLoc}`, {
+      redirect: "manual",
+      headers: { Cookie: upLeewayCookies.join("; ") },
+    });
+    check(
+      "upstream mode: 1 s-old auth satisfies prompt=login&max_age=0 at /authorize (consent, not /login)",
+      upLeewayCont.status === 200 ||
+        (upLeewayCont.status === 302 && (upLeewayCont.headers.get("location") ?? "").startsWith("http://127.0.0.1/callback")),
+      `status=${upLeewayCont.status} loc=${(upLeewayCont.headers.get("location") ?? "").slice(0, 70)}`,
     );
 
     // k) v0.6.1: the `account bind-upstream` CLI makes provision="existing"
