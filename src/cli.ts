@@ -5,6 +5,7 @@
 import { loadConfig } from "./config.js";
 import { Store } from "./storage/db.js";
 import { UserStore, AuthenticationError } from "./auth/accounts.js";
+import { onUserCreatedPurge } from "./migration/purge.js";
 import { resolve } from "node:path";
 import { mkdirSync } from "node:fs";
 
@@ -43,7 +44,10 @@ export async function runAccountCli(argv: string[]): Promise<number> {
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const store = new Store(dataDir);
   try {
-    const users = new UserStore(store);
+    // v0.8.1: same onUserCreated wiring as the server (index.ts) — an account
+    // created HERE must purge a stale §12.2.1 redirect + deleted marker just
+    // like a web-flow re-registration does, not wait for first ID-Cert.
+    const users = new UserStore(store, onUserCreatedPurge(store, config.server.domain));
     const user = users.bindUpstream(username, iss, sub);
     console.log(
       `[account] "${user.username}" is now bound to iss=${iss} sub=${sub}` +

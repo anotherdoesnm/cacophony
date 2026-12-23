@@ -440,7 +440,7 @@ async function main(): Promise<void> {
   const dataDir = mkdtempSync(join(tmpdir(), "cacophony-smoke-"));
   const dataDir2 = mkdtempSync(join(tmpdir(), "cacophony-smoke2-"));
   const dataDir3 = mkdtempSync(join(tmpdir(), "cacophony-smoke3-"));
-  console.log(`\ncacophony smoke test v0.8.0 (data: ${dataDir}, home-a: ${dataDir2}, upstream: ${dataDir3})\n`);
+  console.log(`\ncacophony smoke test v0.8.1 (data: ${dataDir}, home-a: ${dataDir2}, upstream: ${dataDir3})\n`);
 
   // Ports first: the main instance's [s2s.host_overrides] must point at the
   // home-a instance and the stub server, so their ports need to be known
@@ -3354,6 +3354,57 @@ async function main(): Promise<void> {
         bindCliUser?.upstream_sub === "upstream-sub-777" &&
         bindDupCli.status === 1,
       `exit=${bindDupCli.status} err=${(bindDupCli.stderr ?? "").trim().slice(0, 160)}`,
+    );
+
+    // l) v0.8.1: a re-registration created by the `account bind-upstream`
+    //    CLI must purge a stale §12.2.1 redirect + deleted-account marker
+    //    immediately at account creation. v0.8.0 wired the onUserCreated
+    //    purge only in index.ts, so a CLI-provisioned FID kept the deleted
+    //    predecessor's 308 alive until its first ID-Cert issuance. Same
+    //    simulation as the route-level re-registration test below: plant the
+    //    trap (confirmed redirect + deleted marker) directly in the upstream
+    //    instance's db, then create the account via the CLI.
+    const purgeFid = "dorian@upstream.test";
+    const purgeNow = Math.floor(Date.now() / 1000);
+    const trapDb = new DatabaseSync(join(dataDir3, "cacophony.db"));
+    trapDb
+      .prepare(
+        `INSERT INTO redirects (source_fid, target_fid, source_confirmed, target_confirmed, created_at, updated_at)
+         VALUES (?, ?, 1, 1, ?, ?)`,
+      )
+      .run(purgeFid, "somewhere-else@upstream.test", purgeNow, purgeNow);
+    trapDb.prepare("INSERT INTO deleted_accounts (fid, deleted_at) VALUES (?, ?)").run(purgeFid, purgeNow);
+    trapDb.close();
+    const preBind308 = await fetch(`${upstreamBase}/.p2/core/v1/idcert/actor/${purgeFid}`, { redirect: "manual" });
+    check(
+      "CLI re-registration trap set: planted deleted-source redirect answers 308 (§12.2)",
+      preBind308.status === 308,
+      `status=${preBind308.status}`,
+    );
+    const purgeCli = spawnSync(
+      "npx",
+      ["tsx", "src/index.ts", "account", "bind-upstream", "dorian", OP_BASE, "upstream-sub-888"],
+      {
+        cwd: join(import.meta.dirname, ".."),
+        env: bindCliEnv,
+        encoding: "utf8",
+        timeout: 60000,
+      },
+    );
+    check(
+      "CLI: bind-upstream on a deleted FID purges stale redirect + marker at creation (exit 0, purge logged)",
+      purgeCli.status === 0 && (purgeCli.stdout ?? "").includes("stale redirect + deleted marker purged"),
+      `exit=${purgeCli.status} out=${(purgeCli.stdout ?? "").trim().slice(0, 160)} err=${(purgeCli.stderr ?? "").trim().slice(0, 200)}`,
+    );
+    const postBind = await fetch(`${upstreamBase}/.p2/core/v1/idcert/actor/${purgeFid}`, { redirect: "manual" });
+    const postBindDb = new DatabaseSync(join(dataDir3, "cacophony.db"), { readOnly: true });
+    const postRedirect = postBindDb.prepare("SELECT source_fid FROM redirects WHERE source_fid = ?").get(purgeFid);
+    const postMarker = postBindDb.prepare("SELECT fid FROM deleted_accounts WHERE fid = ?").get(purgeFid);
+    postBindDb.close();
+    check(
+      "CLI-provisioned re-registration starts clean: no 308, no redirect row, no marker (before any ID-Cert)",
+      postBind.status === 404 && postRedirect === undefined && postMarker === undefined,
+      `status=${postBind.status} redirect=${postRedirect !== undefined} marker=${postMarker !== undefined}`,
     );
 
     // --- v0.6.0: periodic device-grant sweeper ---------------------------------------

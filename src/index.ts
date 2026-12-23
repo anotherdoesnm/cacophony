@@ -19,6 +19,7 @@ import { migrationRoute } from "./routes/migration.js";
 import { accountRoute } from "./routes/account.js";
 import { DeletedAccountStore } from "./migration/deleted.js";
 import { RedirectStore } from "./migration/redirects.js";
+import { onUserCreatedPurge } from "./migration/purge.js";
 import { rawrRoute } from "./routes/rawr.js";
 import { devLoginRoute } from "./routes/devlogin.js";
 import { deviceRoute, DeviceGrantStore } from "./routes/device.js";
@@ -89,16 +90,12 @@ async function main(): Promise<void> {
   const deletedAccounts = new DeletedAccountStore(store);
 
   // --- M1: embedded OIDC provider + accounts + browser sessions -----------
-  // v0.8.0: a (re-)created account purges a stale §12.2.1 redirect + deleted
-  // marker for its FID — a fresh identity must not inherit the deleted
-  // predecessor's 308 toward some third actor.
-  const users = new UserStore(store, (username: string) => {
-    const fid = `${username}@${config.server.domain}`;
-    if (deletedAccounts.purge(fid)) {
-      redirects.remove(fid);
-      console.log(`[account] re-registered ${fid}: stale redirect + deleted marker purged`);
-    }
-  });
+  // v0.8.0/0.8.1: a (re-)created account purges a stale §12.2.1 redirect +
+  // deleted marker for its FID — a fresh identity must not inherit the deleted
+  // predecessor's 308 toward some third actor. The hook lives in
+  // migration/purge.ts so the `account bind-upstream` CLI wires the exact
+  // same behavior.
+  const users = new UserStore(store, onUserCreatedPurge(store, config.server.domain));
   await bootstrapAdmin(
     users,
     config.auth.bootstrap_admin_username,

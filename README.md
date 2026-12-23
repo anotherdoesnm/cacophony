@@ -19,7 +19,7 @@ roadmap; josata targets the same spec).
 The name: polyphony is many voices agreeing; cacophony is your own noise in
 the mix. Your home, your rules, your noise.
 
-> **Status: v0.8.0, milestone M1 done (+ six bugfix rounds) + the M2 slices +
+> **Status: v0.8.1, milestone M1 done (+ seven bugfix rounds) + the M2 slices +
 > the first two M3 slices (§12.2.1 identity migration redirects, §12.2
 > account deletion): outbound s2s federation, device authorization flow,
 > SQLite metadata, upstream external IdP mode.** Multi-account capable but still single-tenant
@@ -366,8 +366,19 @@ must not force the other. Blob storage stays content-addressed.
 - **Profiles**: §3.4 profile IDs have no routes in any implementation yet —
   tracked as an open question, not scheduled.
 
-## Design notes / known limitations (v0.8.0)
+## Design notes / known limitations (v0.8.1)
 
+- **v0.8.1 bugfix round** (external review of v0.8.0, regression-tested;
+  227 checks kept green + 3 new):
+  - **`account bind-upstream` CLI skipped the re-registration purge.** The CLI
+    constructed its `UserStore` without the `onUserCreated` callback, so an
+    account created offline over a DELETED FID kept the predecessor's stale
+    §12.2.1 redirect + `deleted_accounts` marker (a live 308!) until its first
+    ID-Cert issuance — only the web-flow re-registration purged at creation.
+    The hook moved into `migration/purge.ts` (`onUserCreatedPurge`) and both
+    index.ts and cli.ts wire the exact same callback; the issuance route keeps
+    its guard as defense in depth. Regression-tested: a planted 308 trap is
+    gone the moment the CLI returns, before any certificate exists.
 - **v0.8.0 M3 slice: account deletion (spec §12.2).** The prose defines no
   deletion API — only the consequence for §12.2.1 redirects ("After the
   redirection source deletes their account, Server A MAY select to either
