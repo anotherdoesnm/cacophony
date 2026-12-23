@@ -15,6 +15,7 @@ import type { EventBus } from "../events/bus.js";
 import { parseFid, sameSessionId, type CacheableIDCert } from "../types.js";
 import type { SensitiveValidation } from "../oidc/sensitive.js";
 import { FederationClient, S2sError, type ForeignActorCert } from "../s2s/federation.js";
+import type { RedirectStore } from "../migration/redirects.js";
 
 const CORE_BASE = "/.p2/core/v1";
 
@@ -131,6 +132,7 @@ export function coreRoute(
   actorCerts: Map<string, ActorCertRecord[]>,
   keyTrials: Map<string, KeyTrialEntry>,
   sensitive: SensitiveGate,
+  redirects: RedirectStore,
 ): Hono {
   const route = new Hono();
 
@@ -348,6 +350,25 @@ export function coreRoute(
 
   route.get(`${CORE_BASE}/idcert/actor/:fid`, async (c) => {
     const fid = c.req.param("fid")!.toLowerCase();
+    // §12.2.1 (v0.7.0): while a CONFIRMED (source + target) identity
+    // redirect exists, requests for information about the redirection
+    // source answer 307 toward the target's route on the target's home
+    // server — "Use HTTP 307 to redirect all requests for Alice Old to
+    // Alice New". Checked before the local cert lookup: the redirect is
+    // authoritative for where information about this actor lives now.
+    const redirect = redirects.get(fid);
+    if (redirect?.sourceConfirmed && redirect.targetConfirmed) {
+      const parsedTarget = parseFid(redirect.targetFid);
+      if (parsedTarget) {
+        const apiBase =
+          parsedTarget.domain === config.server.domain
+            ? `${config.server.public_base_url.replace(/\/+$/, "")}/.p2/core/`
+            : await federation.apiBaseFor(parsedTarget.domain, parsedTarget.port);
+        const location = `${apiBase}v1/idcert/actor/${encodeURIComponent(redirect.targetFid)}`;
+        events.publish({ kind: "migration.redirect.followed", fid, targetFid: redirect.targetFid });
+        return c.redirect(location, 307);
+      }
+    }
     const certs = actorCerts.get(fid);
     if (!certs || certs.length === 0) {
       return c.json({ error: "no certificates known for this actor" }, 404);
@@ -402,12 +423,6 @@ export function coreRoute(
     const fid = body.fid.toLowerCase();
     const parsedFid = parseFid(fid);
     if (!parsedFid) return c.json({ error: "malformed federation ID" }, 400);
-    if (parsedFid.domain === config.server.domain) {
-      return c.json(
-        { error: "local actors authenticate through the witnessed OIDC flow (spec §6.7), not the foreign-server key trial" },
-        400,
-      );
-    }
 
     // The signature is 64 raw Ed25519 bytes: hex (128 chars) or base64.
     let signature: Buffer;
@@ -428,6 +443,45 @@ export function coreRoute(
       wantedSerial = BigInt(String(body.serialNumber));
     } catch {
       return c.json({ error: "serialNumber must be an integer (decimal)" }, 400);
+    }
+
+    // v0.7.0 (spec §12.2.1): LOCAL actors complete key trials here too —
+    // the migration flows (POST /migration/redirect, and later GET /data)
+    // authenticate the actor's control of their identity KEYS, which an
+    // HSAT alone does not prove. The verification target is the ID-Cert this
+    // server itself issued; the completion is recorded in the §4.6
+    // transparency registry exactly like a foreign one, and NO session token
+    // is minted — the recorded completion is the artifact the actor
+    // re-presents via the X-P2-core-keytrial header.
+    if (parsedFid.domain === config.server.domain) {
+      const localCert = (actorCerts.get(fid) ?? []).find(
+        (cert) => cert.invalidatedAt === undefined && BigInt(`0x${cert.serial}`) === wantedSerial,
+      );
+      if (!localCert) {
+        return c.json(
+          { error: "no valid, non-invalidated ID-Cert with this serial exists for this local actor" },
+          403,
+        );
+      }
+      const localNow = Math.floor(Date.now() / 1000);
+      let localMatched: KeyTrialEntry | null = null;
+      for (const entry of keyTrials.values()) {
+        if (entry.expires < localNow || entry.completions.length > 0) continue;
+        const solved = nodeVerify(null, Buffer.from(entry.trial, "utf8"), new X509Certificate(localCert.pem).publicKey, signature);
+        if (solved) {
+          localMatched = entry;
+          break;
+        }
+      }
+      if (!localMatched) {
+        return c.json(
+          { error: "signature does not solve any outstanding, unexpired, still-unused challenge string" },
+          403,
+        );
+      }
+      localMatched.completions.push({ fid, serialNumber: Number(wantedSerial), signature: toHex(signature) });
+      events.publish({ kind: "keytrial.completed.local", fid, serialNumber: Number(wantedSerial) });
+      return c.json({ trial: localMatched.trial, expires: String(localMatched.expires) }, 200);
     }
 
     // Gate the outbound s2s work on a locally-checkable precondition FIRST:
@@ -452,9 +506,11 @@ export function coreRoute(
 
     // §6.8 steps 8-10: fetch the actor's ID-Cert from their home server and
     // verify it fully (chain, pDN, validity, cache envelope, §9.7.1).
-    let actorCerts: ForeignActorCert[];
+    // (Named `foreignCerts` — the route-level `actorCerts` map of locally
+    // issued certs stays reachable for the §12.2.1 local branch above.)
+    let foreignCerts: ForeignActorCert[];
     try {
-      actorCerts = await federation.getActorCerts(fid);
+      foreignCerts = await federation.getActorCerts(fid);
     } catch (error) {
       if (error instanceof S2sError) {
         // Unreachable foreign server: not the actor's fault, and not a
@@ -465,7 +521,7 @@ export function coreRoute(
       }
       throw error;
     }
-    const cert = actorCerts.find((candidate) => BigInt(candidate.serialDecimal) === wantedSerial);
+    const cert = foreignCerts.find((candidate) => BigInt(candidate.serialDecimal) === wantedSerial);
     if (!cert) {
       return c.json(
         { error: "no valid, non-invalidated ID-Cert with this serial exists on the actor's home server" },

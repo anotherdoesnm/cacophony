@@ -14,6 +14,8 @@ import { RawrStore } from "./rawr/store.js";
 import { EventBus } from "./events/bus.js";
 import { wellKnownRoute } from "./routes/wellknown.js";
 import { coreRoute } from "./routes/core.js";
+import { migrationRoute } from "./routes/migration.js";
+import { RedirectStore } from "./migration/redirects.js";
 import { rawrRoute } from "./routes/rawr.js";
 import { devLoginRoute } from "./routes/devlogin.js";
 import { deviceRoute, DeviceGrantStore } from "./routes/device.js";
@@ -79,6 +81,9 @@ async function main(): Promise<void> {
   // §6.10 input-constrained device flow: device grants (hashed device codes,
   // short-lived user codes, HSAT handed out once at the next poll).
   const deviceGrants = new DeviceGrantStore(store, config.auth.device_redeem_grace_s);
+  // §12.2.1 identity-migration redirects (v0.7.0): one redirect record per
+  // source actor, dual-confirmation, 307 once active.
+  const redirects = new RedirectStore(store);
 
   // --- M1: embedded OIDC provider + accounts + browser sessions -----------
   const users = new UserStore(store);
@@ -129,7 +134,9 @@ async function main(): Promise<void> {
   app.route("/", oidcProvider({ config, users, webSessions, sessions, events, key: oidcKey, limiter, upstream }));
 
   app.route("/", wellKnownRoute(config));
-  app.route("/", coreRoute(config, identity, sessions, foreignSessions, federation, events, actorCerts, keyTrials, sensitive));
+  app.route("/", coreRoute(config, identity, sessions, foreignSessions, federation, events, actorCerts, keyTrials, sensitive, redirects));
+  // §12.2.1 identity migration: redirect establishment/removal routes.
+  app.route("/", migrationRoute(config, sessions, foreignSessions, redirects, federation, events, actorCerts, keyTrials));
   // The §6.10 device flow: core API endpoints + the human verification page.
   app.route("/", deviceRoute({ config, users, webSessions, sessions, events, grants: deviceGrants }));
   if (config.rawr.enabled) {

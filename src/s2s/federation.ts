@@ -283,6 +283,14 @@ export class FederationClient {
     if (!ok) throw bad("cacheSignature does not verify");
   }
 
+  /** The verified api base URL for a foreign domain — the origin all §12.2.1
+   * redirect Locations point at (v0.7.0). Discovery-cached like every other
+   * consumer of the §5.2 document, so issuing a 307 does not hit the foreign
+   * server per request. */
+  async apiBaseFor(domain: string, port?: string): Promise<string> {
+    return this.discover(domain, port);
+  }
+
   /**
    * The foreign server ID-Cert (spec §5.2 condition 5, §9.6). The cert must
    * be self-signed, a CA, carry DC components equal to the visible domain,

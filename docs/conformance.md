@@ -4,7 +4,7 @@ SPDX-FileCopyrightText: 2026 Cacophony contributors
 SPDX-License-Identifier: MPL-2.0
 -->
 
-# Cacophony v0.6.2 — polyproto-core v1.0-beta.16 conformance audit
+# Cacophony v0.7.0 — polyproto-core v1.0-beta.16 conformance audit
 
 Audited against **beta.16** of the polyproto-core specification
 (polyproto.org, `docs/protocols/core.md` of the
@@ -30,10 +30,12 @@ fixes that round's regression — the max_age comparisons were second-strict
 (auth_time is second-granular), so a login finished one second in the past
 failed max_age=0; every comparison now grants a 5 s leeway — and corrects
 the upstream auto-provision occupancy check to the localpart actually
-chosen. Every
+chosen. v0.7.0 starts M3 with the §12.2.1 identity-migration redirect slice
+(dual confirmation, local key-trial completions, 307s). Every
 new behavior is covered by the smoke suite
-(now 177 checks, including a full cross-instance key trial, the §6.10 device
-flow through to a device ID-Cert, and the upstream-IdP browser login).
+(now 196 checks, including a full cross-instance key trial, the §6.10 device
+flow through to a device ID-Cert, the upstream-IdP browser login, and the
+§12.2.1 redirect flow across two instances in both confirmation orders).
 
 Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 **prose > SDK > stale OpenAPI** and note the discrepancy below.
@@ -119,7 +121,8 @@ Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 | §12.6 OpenAPI error contract: 403 `UPLOAD_FORBIDDEN`, 409 `DUPLICATE_RID`, 411 `LENGTH_REQUIRED`, 413 `{reason: TOO_LARGE, remainingStorageBytes}`, 414 `{reason: RID_TOO_LONG, charLimit}` | **yes** | |
 | §12.6 list (`limit`, `sort`, `previews`), usage `{limit, used}`, info array | **yes** | Previews not generated (omitted); default limit 50. |
 | §12.6 prose resource URI `/.p2/core/resource/<rid>` | **yes** | Both spellings mounted. |
-| §12.1–§12.5, §12.7 migration, re-signing, export/import | **no** [M3] | |
+| §12.2.1 identity-migration redirects: dual confirmation by source (key trial) and target; 307 for requests about the redirection source until account deletion (then 308 or removal) | **yes** (v0.7.0) | `POST /migration/redirect` (source leg: HSAT + `X-P2-core-keytrial` completions that this server RECORDED over a live local ID-Cert; target resolved as a valid actor — local certs or outbound s2s §5.2, unreachable → 502) and `POST /redirect/extern` (target leg: the target's session at the source's server — FSAT from the §6.8 flow, or HSAT for a local target); either leg may arrive first; 202 until both sides confirmed. Active redirects answer 307 on `GET /idcert/actor/{source}` with a Location that serves the target actor's certs on the target's home server (discovery-cached api base). `DELETE /migration/redirect` (source removes) and `DELETE /redirect/extern` (target withdraws) drop the record; records persist in the `redirects` table. Local key-trial completions enter the §4.6 transparency registry. **Deviation:** the prose asks for trials over "all keys with which the actor has sent messages with on this server" — we store no messages, so the set is unknowable; we require a trial over at least one live ID-Cert of the actor. After account deletion the prose allows 308/removal — account deletion is not implemented, so 307 stands while the record exists. |
+| §12.1, §12.3–§12.5, §12.7 re-signing, batches, export/import | **no** [M3] | The local key-trial completion machinery shipped in v0.7.0 is the shared foundation for the §12.5/§12.7 export/import slice (GET /data needs the same X-P2-core-keytrial gate). |
 
 ## OIDC provider (M1) — endpoint conformance
 
@@ -183,13 +186,14 @@ Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 ## Not yet implemented (routes without handlers)
 
 `/abuse`, `/data` (export), `/gateway`, `/key/server`,
-`/messages*` (re-signing), `/migration/*`, `/redirect/extern`, `/services*`,
+`/messages*` (re-signing), `/services*`,
 `/session/idcert/extern`, `/session/keymaterial*`, SCIM `/scim/v2/*`,
 profile routes — milestones M2/M3; see README for the plan. (`/device/authorize`
-and `/device/token` are implemented — see the §6.10 row.)
+and `/device/token` are implemented — see the §6.10 row; `/migration/redirect`
+and `/redirect/extern` are implemented — see the §12.2.1 row.)
 
 stimmgabel (the ecosystem conformance test suite) is not published yet —
-`npm run smoke` (177 checks) remains the executable conformance control, plus
+`npm run smoke` (196 checks) remains the executable conformance control, plus
 `scripts/openssl_check.ts` for DER-level inspection of issued certificates.
 The M2 slice is smoke-tested across two live cacophony instances (the actor's
 home server issues the real cert; the authenticating server fetches and

@@ -19,7 +19,8 @@ roadmap; josata targets the same spec).
 The name: polyphony is many voices agreeing; cacophony is your own noise in
 the mix. Your home, your rules, your noise.
 
-> **Status: v0.6.2, milestone M1 done (+ four bugfix rounds) + the M2 slices:
+> **Status: v0.7.0, milestone M1 done (+ four bugfix rounds) + the M2 slices +
+> the first M3 slice (§12.2.1 identity migration redirects):
 > outbound s2s federation, device authorization flow, SQLite metadata,
 > upstream external IdP mode.** Multi-account capable but still single-tenant
 > oriented, not audited, spec is a beta and will change. Do not feed it your
@@ -182,13 +183,47 @@ npm start -- account bind-upstream alice https://idp.example.com <sub>
 # the password-less account if it does not exist yet
 ```
 
+## Identity migration redirect in one minute (M3 slice, spec §12.2.1, v0.7.0)
+
+```text
+helena@cacophony.test (source) wants her identity to point at
+helena@homea.test (target)
+  └─ source leg (HSAT + proof of key ownership):
+       GET  /.p2/core/v1/session/auth   → challenge string (§4.6)
+       helena signs it with her private identity key
+       POST /.p2/core/v1/session/auth { signature, fid, serialNumber }
+            → completion recorded (§4.6 transparency registry, no token)
+       POST /.p2/core/v1/migration/redirect  body = target FID
+            + X-P2-core-keytrial: [{ signature, fid, serialNumber }]
+            → target resolved + verified (local certs or outbound s2s §5.2)
+            → 202 while the target has not confirmed
+  └─ target leg (proving itself at the SOURCE's server):
+       the target completes the §6.8 key-trial flow here (FSAT)
+       — or presents its HSAT if it is a local actor —
+       POST /.p2/core/v1/redirect/extern?redirectSourceFid=…
+            → both sides confirmed → redirect active
+  └─ active redirect: GET /idcert/actor/{source} → 307 to the target's
+     route on the target's home server (Location serves the target's certs)
+  └─ DELETE /migration/redirect?removeActorFid=… (source removes)
+     DELETE /redirect/extern?redirectSourceFid=… (target withdraws)
+```
+
+Either leg may arrive first. A redirect is one row per source, valid for
+exactly one target (a new request re-points it and resets confirmations);
+the confirmation legs are withdrawn only by deleting the whole record.
+Account migration is not a sensitive action (§12.1) — the key-trial proof
+replaces the sensitive-action proof. After the source deletes their
+account the server MAY switch to 308 or drop the redirect entirely (we
+always answer 307 while the record exists; account deletion itself is not
+implemented yet).
+
 ## Quickstart
 
 ```sh
 npm install
 cp cacophony.example.toml cacophony.toml   # edit domain/public_base_url/credentials
 npm run dev                                # serves http://127.0.0.1:8477
-npm run smoke                              # 177-check end-to-end beta.16 conformance test
+npm run smoke                              # 196-check end-to-end beta.16 conformance test
 ```
 
 Bootstrap the first account on an empty data dir:
@@ -295,9 +330,13 @@ must not force the other. Blob storage stays content-addressed.
   [polyproto-dot-org#235](https://codeberg.org/polyphony/polyproto-dot-org/issues/235)
   SCIM may end up optional-for-whoever-wants-it rather than MUST; watch that
   issue.
-- **M3**: gateway events over the event-bus seam (spec §10 opcodes; MQTT
-  upstream proposal pending — see polyphony discussions), RawR redirects
-  (308), previews, export/import (§12.7), migration redirects.
+- **M3 (started in v0.7.0)**: ~~identity migration redirects (§12.2.1)~~ —
+  **done in v0.7.0** (dual source/target confirmation, local key-trial
+  completions, 307s on /idcert/actor/{source}, both confirmation orders,
+  withdrawal by either side, §4.6 transparency; 19 new smoke checks). Still
+  open in M3: gateway events over the event-bus seam (spec §10 opcodes; MQTT
+  upstream proposal pending — see polyphony discussions), RawR previews,
+  §12.3 re-signing, §12.4 batches, §12.5/§12.7 export/import.
 - **Conformance**: run [stimmgabel](https://codeberg.org/polyphony/stimmgabel)
   against issued certs/signatures once it is ready; re-audit on every spec
   bump (beta.16 audit done in v0.3.0 — see below). Interop re-check
@@ -318,8 +357,28 @@ must not force the other. Blob storage stays content-addressed.
 - **Profiles**: §3.4 profile IDs have no routes in any implementation yet —
   tracked as an open question, not scheduled.
 
-## Design notes / known limitations (v0.6.2)
+## Design notes / known limitations (v0.7.0)
 
+- **v0.7.0 M3 slice: identity migration redirects (spec §12.2.1).** The
+  source leg (POST /migration/redirect) demands a server-RECORDED, unexpired
+  local key-trial completion presented via X-P2-core-keytrial — POST
+  /session/auth now completes LOCAL key trials too (verification against the
+  ID-Cert this server issued, completion into the §4.6 transparency
+  registry, no session token minted). The prose asks for trials over "all
+  keys with which the actor has sent messages with on this server"; we store
+  no messages, so the exact set is unknowable — we require a trial over at
+  least one LIVE ID-Cert of the actor (flagged in the conformance audit).
+  The target leg (POST /redirect/extern) accepts the target's session at the
+  source's server — an FSAT from the §6.8 flow (exactly the challenge leg
+  the prose sequence draws) or an HSAT for a local target. Active redirects
+  answer 307 on GET /idcert/actor/{source} toward the target's route; after
+  account deletion the prose allows 308 or removal, but account deletion is
+  not implemented, so 307 stands while the record exists. Redirect records
+  persist in the `redirects` table (one row per source, one target each,
+  both confirmation flags). 19 new smoke checks cover both confirmation
+  orders, foreign AND local targets, the cross-instance 307 (following the
+  Location actually serves the target's certs), forged/absent key-trial
+  presentations, non-target sessions, withdrawals and cleanup.
 - **v0.6.2 bugfix round** (external review of v0.6.1, all regression-tested;
   172 checks kept green + 5 new):
   - **`max_age=0` was second-strict.** `auth_time` is a second-granularity

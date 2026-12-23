@@ -16,6 +16,11 @@
  *   sensitive proofs (happy path, replay, foreign-session nonce, tampered
  *   signature, expired nonce, stale auth_time) -> same-key renewal (§9.1) ->
  *   key trial challenge strings (§4.6) -> RawR (§12.6) -> logout, revocation.
+ *   v0.7.0: identity migration redirects (§12.2.1) — a local key-trial
+ *   completion for the redirect source, dual source/target confirmation
+ *   (foreign target via FSAT, local target via HSAT, both orders), 307s on
+ *   GET /idcert/actor/{source} toward the target, withdrawals, §4.6
+ *   transparency of local completions.
  *   v0.6.0: pre-seeded users.json is IMPORTED into the SQLite metadata db on
  *   first boot; the periodic device-grant sweeper drops expired grants
  *   without any further traffic.
@@ -434,7 +439,7 @@ async function main(): Promise<void> {
   const dataDir = mkdtempSync(join(tmpdir(), "cacophony-smoke-"));
   const dataDir2 = mkdtempSync(join(tmpdir(), "cacophony-smoke2-"));
   const dataDir3 = mkdtempSync(join(tmpdir(), "cacophony-smoke3-"));
-  console.log(`\ncacophony smoke test v0.6.2 (data: ${dataDir}, home-a: ${dataDir2}, upstream: ${dataDir3})\n`);
+  console.log(`\ncacophony smoke test v0.7.0 (data: ${dataDir}, home-a: ${dataDir2}, upstream: ${dataDir3})\n`);
 
   // Ports first: the main instance's [s2s.host_overrides] must point at the
   // home-a instance and the stub server, so their ports need to be known
@@ -1328,9 +1333,12 @@ async function main(): Promise<void> {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ signature: "a".repeat(128), fid: "helena@cacophony.test", serialNumber: 1 }),
     });
+    // v0.7.0: local actors DO complete key trials here now (§12.2.1 leg) —
+    // but a garbage signature over a bogus serial never passes, and a local
+    // completion NEVER mints a session token (no FSAT in the response).
     check(
-      "POST /session/auth: local actors do not use the foreign-server flow (400)",
-      trialLocal.status === 400,
+      "POST /session/auth: local actor with a bogus signature/serial -> 403, no token minted",
+      trialLocal.status === 403,
     );
     // Mint a fresh trial right before the POST: the completion handler
     // refuses to do ANY outbound s2s work unless an unexpired, unused trial
@@ -2042,6 +2050,271 @@ async function main(): Promise<void> {
         allowedError.kind === "invalid" &&
         stubHits > loopbackBefore + 1,
       `error=${String(allowedError)} hits=${stubHits - loopbackBefore}`,
+    );
+
+    // --- v0.7.0: identity migration redirects (spec §12.2.1) ---------------------
+    // helena@cacophony.test (source, HSAT + live ID-Cert sess-helena-1 whose
+    // private key the smoke holds) redirects to helena@homea.test (foreign
+    // target, FSAT via the §6.8 flow) — then to malte@cacophony.test (local
+    // target, HSAT). Both confirmation orders, the 307s, the negatives, and
+    // the §4.6 transparency of the local key trial are covered.
+    const migHelenaFid = "helena@cacophony.test";
+    const migTargetFid = `helena@${HOME_A}`;
+    const migSerial = Number(BigInt(`0x${renewedCert.serialNumber}`).toString(10));
+
+    // A) The source completes a LOCAL key trial over its live ID-Cert.
+    const migChal = await fetch(`${core}/session/auth`);
+    const migTrial = ((await migChal.json()) as { trial?: string }).trial!;
+    const migSig = await crypto.subtle.sign("Ed25519", keys.privateKey, Buffer.from(migTrial, "utf8"));
+    const migSigHex = Buffer.from(migSig).toString("hex");
+    const migCompletion = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signature: migSigHex, fid: migHelenaFid, serialNumber: migSerial }),
+    });
+    const migCompletionJson = (await migCompletion.json()) as { trial?: string; expires?: string; fsat?: string };
+    check(
+      "local actor completes a key trial (POST /session/auth, §12.2.1 leg 1: no token minted)",
+      migCompletion.status === 200 && migCompletionJson.trial === migTrial && migCompletionJson.fsat === undefined,
+      `status=${migCompletion.status} body=${JSON.stringify(migCompletionJson).slice(0, 90)}`,
+    );
+
+    // B) POST /migration/redirect without a valid key-trial presentation.
+    const migNoTrial = await fetch(`${core}/migration/redirect`, {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "text/plain" },
+      body: migTargetFid,
+    });
+    check("redirect request without X-P2-core-keytrial -> 403 (HSAT alone is not enough)", migNoTrial.status === 403);
+    const migForgedTrial = await fetch(`${core}/migration/redirect`, {
+      method: "POST",
+      headers: {
+        ...auth,
+        "Content-Type": "text/plain",
+        "X-P2-core-keytrial": JSON.stringify([{ signature: "ab".repeat(64), fid: migHelenaFid, serialNumber: migSerial }]),
+      },
+      body: migTargetFid,
+    });
+    check("redirect request with a forged (unrecorded) key-trial completion -> 403", migForgedTrial.status === 403);
+
+    // C) The genuine request: 202 while the target has not confirmed.
+    const migKeyTrialHeader = JSON.stringify([{ signature: migSigHex, fid: migHelenaFid, serialNumber: migSerial }]);
+    const migRequest = await fetch(`${core}/migration/redirect`, {
+      method: "POST",
+      headers: { ...auth, "Content-Type": "text/plain", "X-P2-core-keytrial": migKeyTrialHeader },
+      body: migTargetFid,
+    });
+    const migRequestJson = (await migRequest.json()) as { redirect?: { sourceConfirmed?: boolean; targetConfirmed?: boolean }; active?: boolean };
+    check(
+      "POST /migration/redirect with the recorded completion -> 202 (source confirmed, target pending)",
+      migRequest.status === 202 &&
+        migRequestJson.redirect?.sourceConfirmed === true &&
+        migRequestJson.redirect?.targetConfirmed === false,
+      `status=${migRequest.status} body=${JSON.stringify(migRequestJson).slice(0, 120)}`,
+    );
+    const migUnconfirmed = await fetch(`${core}/idcert/actor/${migHelenaFid}`);
+    check(
+      "one-sided redirect: GET /idcert/actor/source still 200 (no 307 until both sides confirm)",
+      migUnconfirmed.status === 200,
+      `status=${migUnconfirmed.status}`,
+    );
+
+    // D) The target confirms with a session at the SOURCE's server: an FSAT
+    //    via the §6.8 flow for the foreign target.
+    const migFsatChal = await fetch(`${core}/session/auth`);
+    const migFsatTrial = ((await migFsatChal.json()) as { trial?: string }).trial!;
+    const migFsatSig = await crypto.subtle.sign("Ed25519", csrA.keys.privateKey, Buffer.from(migFsatTrial, "utf8"));
+    const migFsatResp = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signature: Buffer.from(migFsatSig).toString("hex"), fid: migTargetFid, serialNumber: Number(serialA) }),
+    });
+    const migFsat = ((await migFsatResp.json()) as { fsat?: string }).fsat!;
+    check(
+      "the foreign target proves itself at the source server (§6.8 challenge leg -> FSAT)",
+      migFsatResp.status === 200 && typeof migFsat === "string",
+      `status=${migFsatResp.status}`,
+    );
+
+    // E) A session of a DIFFERENT actor cannot confirm someone else's redirect.
+    const migWrongExtern = await fetch(
+      `${core}/redirect/extern?redirectSourceFid=${encodeURIComponent(migHelenaFid)}`,
+      { method: "POST", headers: malteAuth },
+    );
+    check("extern confirmation from a non-target session -> 403", migWrongExtern.status === 403, `status=${migWrongExtern.status}`);
+
+    // F) The target's own extern confirmation activates the redirect.
+    const migExtern = await fetch(
+      `${core}/redirect/extern?redirectSourceFid=${encodeURIComponent(migHelenaFid)}`,
+      { method: "POST", headers: { Authorization: `Bearer ${migFsat}` } },
+    );
+    const migExternJson = (await migExtern.json()) as { active?: boolean };
+    check(
+      "POST /redirect/extern with the target's FSAT -> 200, redirect active",
+      migExtern.status === 200 && migExternJson.active === true,
+      `status=${migExtern.status}`,
+    );
+
+    // G) Active redirect: requests about the source answer 307 toward the
+    //    target's home server — and the Location actually serves the certs.
+    const migRedirected = await fetch(`${core}/idcert/actor/${migHelenaFid}`, { redirect: "manual" });
+    const migLocation = migRedirected.headers.get("location") ?? "";
+    const migFollowed = await fetch(migLocation);
+    const migFollowedJson = (await migFollowed.json().catch(() => null)) as Array<{ idCertPem?: string }> | null;
+    check(
+      "active redirect: GET /idcert/actor/source -> 307 to the target's home server route",
+      migRedirected.status === 307 &&
+        migLocation === `${devBase}/.p2/core/v1/idcert/actor/${encodeURIComponent(migTargetFid)}`,
+      `status=${migRedirected.status} location=${migLocation}`,
+    );
+    check(
+      "following the 307 Location serves the target actor's ID-Certs (cross-instance)",
+      migFollowed.status === 200 && (migFollowedJson?.length ?? 0) >= 1 && (migFollowedJson![0]!.idCertPem ?? "").startsWith("-----BEGIN CERTIFICATE-----"),
+      `status=${migFollowed.status}`,
+    );
+
+    // H) The source removes the redirect; the actor route is back to 200.
+    const migRemove = await fetch(`${core}/migration/redirect?removeActorFid=${encodeURIComponent(migTargetFid)}`, {
+      method: "DELETE",
+      headers: auth,
+    });
+    const migAfterRemove = await fetch(`${core}/idcert/actor/${migHelenaFid}`);
+    check(
+      "DELETE /migration/redirect (source) -> 204; actor route serves locally again",
+      migRemove.status === 204 && migAfterRemove.status === 200,
+      `remove=${migRemove.status} after=${migAfterRemove.status}`,
+    );
+
+    // I) The other order: the TARGET confirms first (202), the source's
+    //    request then activates the redirect immediately (200).
+    const migFsat2Chal = await fetch(`${core}/session/auth`);
+    const migFsat2Trial = ((await migFsat2Chal.json()) as { trial?: string }).trial!;
+    const migFsat2Sig = await crypto.subtle.sign("Ed25519", csrA.keys.privateKey, Buffer.from(migFsat2Trial, "utf8"));
+    const migFsat2Resp = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signature: Buffer.from(migFsat2Sig).toString("hex"), fid: migTargetFid, serialNumber: Number(serialA) }),
+    });
+    const migFsat2 = ((await migFsat2Resp.json()) as { fsat?: string }).fsat!;
+    const migExternFirst = await fetch(
+      `${core}/redirect/extern?redirectSourceFid=${encodeURIComponent(migHelenaFid)}`,
+      { method: "POST", headers: { Authorization: `Bearer ${migFsat2}` } },
+    );
+    check(
+      "extern-first order: target confirms before the source -> 202 (source pending)",
+      migExternFirst.status === 202,
+      `status=${migExternFirst.status}`,
+    );
+    const migChal2 = await fetch(`${core}/session/auth`);
+    const migTrial2 = ((await migChal2.json()) as { trial?: string }).trial!;
+    const migSig2 = await crypto.subtle.sign("Ed25519", keys.privateKey, Buffer.from(migTrial2, "utf8"));
+    const migSig2Hex = Buffer.from(migSig2).toString("hex");
+    const migCompletion2 = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signature: migSig2Hex, fid: migHelenaFid, serialNumber: migSerial }),
+    });
+    const migRequest2 = await fetch(`${core}/migration/redirect`, {
+      method: "POST",
+      headers: {
+        ...auth,
+        "Content-Type": "text/plain",
+        "X-P2-core-keytrial": JSON.stringify([{ signature: migSig2Hex, fid: migHelenaFid, serialNumber: migSerial }]),
+      },
+      body: migTargetFid,
+    });
+    const migRequest2Json = (await migRequest2.json()) as { active?: boolean };
+    const migRedirected2 = await fetch(`${core}/idcert/actor/${migHelenaFid}`, { redirect: "manual" });
+    check(
+      "source request after the target's confirmation -> 200, redirect active immediately",
+      migRequest2.status === 200 && migRequest2Json.active === true && migRedirected2.status === 307,
+      `request=${migRequest2.status} redirected=${migRedirected2.status}`,
+    );
+    // The target withdraws; the redirect is gone.
+    const migWithdraw = await fetch(
+      `${core}/redirect/extern?redirectSourceFid=${encodeURIComponent(migHelenaFid)}`,
+      { method: "DELETE", headers: { Authorization: `Bearer ${migFsat2}` } },
+    );
+    const migAfterWithdraw = await fetch(`${core}/idcert/actor/${migHelenaFid}`);
+    check(
+      "DELETE /redirect/extern (target withdraws) -> 200; no 307 afterwards",
+      migWithdraw.status === 200 && migAfterWithdraw.status === 200,
+      `withdraw=${migWithdraw.status} after=${migAfterWithdraw.status}`,
+    );
+
+    // J) A LOCAL target: malte already holds a live ID-Cert (sess-malte-1,
+    //    issued earlier in this run); helena redirects to malte@cacophony.test
+    //    and the extern leg uses malte's HSAT.
+    const malteFid = "malte@cacophony.test";
+    const migChal3 = await fetch(`${core}/session/auth`);
+    const migTrial3 = ((await migChal3.json()) as { trial?: string }).trial!;
+    const migSig3 = await crypto.subtle.sign("Ed25519", keys.privateKey, Buffer.from(migTrial3, "utf8"));
+    const migSig3Hex = Buffer.from(migSig3).toString("hex");
+    // Record the completion server-side FIRST — the X-P2-core-keytrial
+    // presentation must reference a trial this server itself verified.
+    const migCompletion3 = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signature: migSig3Hex, fid: migHelenaFid, serialNumber: migSerial }),
+    });
+    check(
+      "third local key-trial completion for the local-target redirect (200)",
+      migCompletion3.status === 200,
+      `status=${migCompletion3.status}`,
+    );
+    const migLocalRequest = await fetch(`${core}/migration/redirect`, {
+      method: "POST",
+      headers: {
+        ...auth,
+        "Content-Type": "text/plain",
+        "X-P2-core-keytrial": JSON.stringify([{ signature: migSig3Hex, fid: migHelenaFid, serialNumber: migSerial }]),
+      },
+      body: malteFid,
+    });
+    const migLocalExtern = await fetch(
+      `${core}/redirect/extern?redirectSourceFid=${encodeURIComponent(migHelenaFid)}`,
+      { method: "POST", headers: malteAuth },
+    );
+    const migLocalRedirected = await fetch(`${core}/idcert/actor/${migHelenaFid}`, { redirect: "manual" });
+    const migLocalLocation = migLocalRedirected.headers.get("location") ?? "";
+    check(
+      "local target redirect: source request 202, target's HSAT confirms, actor route 307 to the local target",
+      migLocalRequest.status === 202 &&
+        migLocalExtern.status === 200 &&
+        migLocalRedirected.status === 307 &&
+        migLocalLocation === `${base}/.p2/core/v1/idcert/actor/${encodeURIComponent(malteFid)}`,
+      `req=${migLocalRequest.status} extern=${migLocalExtern.status} redirect=${migLocalRedirected.status} loc=${migLocalLocation}`,
+    );
+    const migLocalCleanup = await fetch(`${core}/migration/redirect?removeActorFid=${encodeURIComponent(malteFid)}`, {
+      method: "DELETE",
+      headers: auth,
+    });
+    check("local target redirect removed by the source (204)", migLocalCleanup.status === 204, `status=${migLocalCleanup.status}`);
+
+    // K) §4.6 transparency: the LOCAL completions are publicly verifiable
+    //    after trial expiry, exactly like foreign ones.
+    await sleep(SMOKE_KEYTRIAL_TTL * 1000 + 2500);
+    const migRegistry = await fetch(`${core}/keytrial/${migHelenaFid}`);
+    const migRegistryJson = (await migRegistry.json().catch(() => null)) as
+      | Array<{ keyTrial?: { trial?: string }; keyTrialCompletion?: Array<{ fid?: string; serialNumber?: number; signature?: string }> }>
+      | null;
+    const migLocalCompletions = (migRegistryJson ?? []).flatMap((entry) => entry.keyTrialCompletion ?? []);
+    check(
+      "local key-trial completions enter the §4.6 transparency registry after expiry",
+      migRegistry.status === 200 &&
+        migLocalCompletions.some((completion) => completion.fid === migHelenaFid && completion.serialNumber === migSerial),
+      `status=${migRegistry.status} completions=${migLocalCompletions.length}`,
+    );
+
+    // L) The redirect state is persisted in cacophony.db (and empty after the
+    //    cleanups above — one row per source, removed with the redirect).
+    const migDb = new DatabaseSync(dbPath, { readOnly: true });
+    const migRedirectRows = migDb.prepare("SELECT source_fid, target_fid FROM redirects").all() as Array<{ source_fid: string; target_fid: string }>;
+    migDb.close();
+    check(
+      "redirect records persist in cacophony.db and all test redirects were cleaned up",
+      migRedirectRows.length === 0,
+      JSON.stringify(migRedirectRows),
     );
 
     // --- M2: input-constrained device flow (spec §6.10) ------------------------

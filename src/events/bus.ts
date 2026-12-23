@@ -29,7 +29,13 @@ export type CacophonyEvent =
   | { kind: "device.grant.requested"; clientId: string }
   | { kind: "device.grant.approved"; fid: string }
   | { kind: "device.grant.denied"; fid: string }
-  | { kind: "device.token.issued"; fid: string; clientId: string };
+  | { kind: "device.token.issued"; fid: string; clientId: string }
+  | { kind: "migration.redirect.requested"; fid: string; targetFid: string }
+  | { kind: "migration.redirect.removed"; fid: string; targetFid: string }
+  | { kind: "migration.redirect.extern.confirmed"; fid: string; sourceFid: string }
+  | { kind: "migration.redirect.extern.withdrawn"; fid: string; sourceFid: string }
+  | { kind: "migration.redirect.followed"; fid: string; targetFid: string }
+  | { kind: "keytrial.completed.local"; fid: string; serialNumber: number };
 
 type Listener = (event: CacophonyEvent) => void;
 
