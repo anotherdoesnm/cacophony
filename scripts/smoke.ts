@@ -48,12 +48,12 @@
 import "reflect-metadata";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:net";
-import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
+import { createServer as createHttpServer, request as httpRequest, type Server as HttpServer } from "node:http";
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, statSync, existsSync, mkdirSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as x509 from "@peculiar/x509";
-import { X509Certificate, createPublicKey, createHash, randomBytes, verify as verifySignature, generateKeyPairSync, createSign } from "node:crypto";
+import { X509Certificate, createPublicKey, createHash, randomBytes, verify as verifySignature, generateKeyPairSync, createSign, scryptSync, createCipheriv } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { buildTar, parseTar, buildExportArchive, parseImportArchive } from "../src/migration/p2export.js";
@@ -453,7 +453,7 @@ async function main(): Promise<void> {
   // the key passphrase from THIS process env — encrypted key material at rest.
   const SMOKE_KEY_PASSPHRASE = "smoke-key-passphrase-v10";
   process.env["CACOPHONY_KEY_PASSPHRASE"] = SMOKE_KEY_PASSPHRASE;
-  console.log(`\ncacophony smoke test v0.10.0 (data: ${dataDir}, home-a: ${dataDir2}, upstream: ${dataDir3})\n`);
+  console.log(`\ncacophony smoke test v0.10.1 (data: ${dataDir}, home-a: ${dataDir2}, upstream: ${dataDir3})\n`);
 
   // Ports first: the main instance's [s2s.host_overrides] must point at the
   // home-a instance and the stub server, so their ports need to be known
@@ -4268,6 +4268,68 @@ async function main(): Promise<void> {
       `files=${filesLimitImport.status} unpacked=${unpackedLimitImport.status} body=${bodyLimitImport.status}`,
     );
 
+    // v0.10.1: the body cap fires BEFORE the body is buffered — two raw-HTTP
+    // probes against this instance's 16 KiB cap, both with the client NEVER
+    // finishing the request body. (v0.10.0 read the whole body with
+    // arrayBuffer() before checking, so the oversized declared length would
+    // hang forever waiting for 32 MiB that never arrive, and the chunked
+    // stream would never end either.)
+    const rawImportPath = "/.p2/core/v1/migration/data";
+    const declaredProof = await freshImportProof();
+    const declaredProbe = await new Promise<number>((resolve) => {
+      const req = httpRequest(
+        {
+          host: "127.0.0.1",
+          port: port2,
+          path: rawImportPath,
+          method: "POST",
+          headers: { ...adminAuth, "Content-Type": "application/gzip", ...declaredProof, "Content-Length": String(32 * 1024 * 1024) },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+          req.destroy();
+        },
+      );
+      req.on("error", () => resolve(-1));
+      req.setTimeout(10_000, () => {
+        req.destroy();
+        resolve(-2);
+      });
+      // The first 4 KiB slice of the "32 MiB" body — end() is never called.
+      req.write(Buffer.alloc(4096));
+    });
+    const chunkedProof = await freshImportProof();
+    const chunkedProbe = await new Promise<number>((resolve) => {
+      const req = httpRequest(
+        {
+          host: "127.0.0.1",
+          port: port2,
+          path: rawImportPath,
+          method: "POST",
+          // No Content-Length -> Node falls back to Transfer-Encoding: chunked.
+          headers: { ...adminAuth, "Content-Type": "application/gzip", ...chunkedProof },
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode ?? 0);
+          req.destroy();
+        },
+      );
+      req.on("error", () => resolve(-1));
+      req.setTimeout(10_000, () => {
+        req.destroy();
+        resolve(-2);
+      });
+      // 6 x 4 KiB = 24 KiB > 16 KiB cap, request never ended.
+      for (let i = 0; i < 6; i += 1) req.write(Buffer.alloc(4 * 1024));
+    });
+    check(
+      "v0.10.1: an oversized declared Content-Length answers 413 before any body byte is read; an unfinished chunked stream is capped mid-flight (413, rest never buffered)",
+      declaredProbe === 413 && chunkedProbe === 413,
+      `declared=${declaredProbe} chunked=${chunkedProbe}`,
+    );
+
     // Store unit: blob creation tracking + orphan release (the machinery the
     // route's ROLLBACK path relies on).
     const unitBlobDir = mkdtempSync(join(tmpdir(), "cacophony-smoke-blob-"));
@@ -4364,6 +4426,71 @@ async function main(): Promise<void> {
         (await expectKeyVaultError(() => decryptJson(readFileSync(vaultPath, "utf8"), "oidc_key.json", "pass-1"), /not a .* envelope/)),
       "all three rejected",
     );
+
+    // --- v0.10.1: envelope scrypt parameters are applied and validated -------
+    // A hand-crafted envelope with NON-default params (n=8192, r=4, p=2)
+    // decrypts only if the KDF actually uses the recorded params. v0.10.0
+    // passed {n,r,p} to scryptSync; Node ignored the lowercase n and used the
+    // default cost 16384 — such an envelope only ever worked by accident.
+    const kdfDir = mkdtempSync(join(tmpdir(), "cacophony-smoke-kdf-"));
+    const kdfPayload = { secret: "kdf-params-applied" };
+    const kdfSalt = randomBytes(32);
+    const kdfIv = randomBytes(12);
+    const kdfKey = scryptSync("pass-kdf", kdfSalt, 32, { N: 8192, r: 4, p: 2 });
+    const kdfCipher = createCipheriv("aes-256-gcm", kdfKey, kdfIv);
+    kdfCipher.setAAD(Buffer.from("cacophony.keyvault.v1:identity.json", "utf8"));
+    const kdfCiphertext = Buffer.concat([
+      kdfCipher.update(Buffer.from(JSON.stringify(kdfPayload), "utf8")),
+      kdfCipher.final(),
+      kdfCipher.getAuthTag(),
+    ]);
+    const kdfNonDefaultText = JSON.stringify({
+      format: "cacophony.keyvault.v1",
+      file: "identity.json",
+      kdf: { name: "scrypt", n: 8192, r: 4, p: 2, salt: kdfSalt.toString("hex") },
+      cipher: { name: "aes-256-gcm", iv: kdfIv.toString("hex") },
+      ciphertext: kdfCiphertext.toString("hex"),
+    });
+    const kdfNonDefault = decryptJson(kdfNonDefaultText, "identity.json", "pass-kdf") as { secret?: string };
+    // A v0.10.0-style envelope (default params n=16384, r=8, p=1) roundtrips.
+    const kdfV0100Path = join(kdfDir, "identity.json");
+    writeEncryptedJson(kdfV0100Path, "identity.json", kdfPayload, "pass-v0100");
+    const kdfV0100Text = readFileSync(kdfV0100Path, "utf8");
+    const kdfV0100 = decryptJson(kdfV0100Text, "identity.json", "pass-v0100") as { secret?: string };
+    check(
+      "v0.10.1 unit: envelope scrypt params are applied — a non-default (n=8192,r=4,p=2) envelope decrypts; v0.10.0-style (n=16384,r=8,p=1) envelopes still decrypt",
+      kdfNonDefault.secret === "kdf-params-applied" && kdfV0100.secret === "kdf-params-applied" && kdfV0100Text.includes('"n": 16384'),
+      `nonDefault=${kdfNonDefault.secret ?? "REJECTED"} v0100=${kdfV0100.secret ?? "REJECTED"}`,
+    );
+
+    // Param tamper: a valid-but-different rewrite changes the derived key, so
+    // GCM authentication fails (indistinguishable from a wrong passphrase).
+    const kdfBase = JSON.parse(kdfV0100Text) as { kdf: Record<string, unknown> };
+    const kdfEnvelopeWith = (patch: Record<string, unknown>): string =>
+      JSON.stringify({ ...kdfBase, kdf: { ...kdfBase.kdf, ...patch } });
+    check(
+      "v0.10.1 unit: rewriting a valid envelope's kdf params (n or r) fails authentication — the recorded params are the source of truth",
+      (await expectKeyVaultError(() => decryptJson(kdfEnvelopeWith({ n: 8192 }), "identity.json", "pass-v0100"), /could not be decrypted/)) &&
+        (await expectKeyVaultError(() => decryptJson(kdfEnvelopeWith({ r: 16 }), "identity.json", "pass-v0100"), /could not be decrypted/)),
+      "both rejected",
+    );
+
+    // Invalid params never reach the KDF at all: not a power of two, below
+    // the cost floor, fractional, missing, zero, or a memory-hungry combo
+    // (128*n*r over Node's 32 MiB scrypt maxmemory).
+    check(
+      "v0.10.1 unit: invalid kdf params (non-power-of-two n, n below floor, missing n, r=0, p=0, fractional r, oversized memory combos) are rejected as malformed",
+      (await expectKeyVaultError(() => decryptJson(kdfEnvelopeWith({ n: 100 }), "identity.json", "pass-v0100"), /scrypt parameters are invalid/)) &&
+        (await expectKeyVaultError(() => decryptJson(kdfEnvelopeWith({ n: 512 }), "identity.json", "pass-v0100"), /scrypt parameters are invalid/)) &&
+        (await expectKeyVaultError(() => decryptJson(kdfEnvelopeWith({ n: undefined }), "identity.json", "pass-v0100"), /scrypt parameters are invalid/)) &&
+        (await expectKeyVaultError(() => decryptJson(kdfEnvelopeWith({ r: 0 }), "identity.json", "pass-v0100"), /scrypt parameters are invalid/)) &&
+        (await expectKeyVaultError(() => decryptJson(kdfEnvelopeWith({ p: 0 }), "identity.json", "pass-v0100"), /scrypt parameters are invalid/)) &&
+        (await expectKeyVaultError(() => decryptJson(kdfEnvelopeWith({ r: 1.5 }), "identity.json", "pass-v0100"), /scrypt parameters are invalid/)) &&
+        (await expectKeyVaultError(() => decryptJson(kdfEnvelopeWith({ n: 8192, r: 64 }), "identity.json", "pass-v0100"), /scrypt parameters are invalid/)) &&
+        (await expectKeyVaultError(() => decryptJson(kdfEnvelopeWith({ n: 4194304 }), "identity.json", "pass-v0100"), /scrypt parameters are invalid/)),
+      "all rejected before any KDF work",
+    );
+    rmSync(kdfDir, { recursive: true, force: true });
 
     const migUnitPath = join(unitVaultDir, "oidc_key.json");
     writeFileSync(migUnitPath, JSON.stringify({ privateKeyJwk: { kty: "OKP", d: "plain-d", x: "px" } }));

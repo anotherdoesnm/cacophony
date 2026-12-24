@@ -190,13 +190,54 @@ export function dataRoute(options: {
     }
 
     // Parse + validate the archive BEFORE any write. The import ceilings of
-    // config.migration bound the gzip bomb surface (v0.9.1).
-    const body = Buffer.from(await c.req.arrayBuffer());
-    if (body.length > options.config.migration.import_max_body_bytes) {
-      return c.json(
-        { error: "the P2Export body exceeds the import size limit", reason: "TOO_LARGE" },
-        413,
-      );
+    // config.migration bound the gzip bomb surface (v0.9.1); since v0.10.1 the
+    // body cap is enforced BEFORE the body is buffered: an honest
+    // Content-Length over the cap answers 413 without reading a byte, and a
+    // lying or absent Content-Length is capped while streaming, so the full
+    // body never lands in memory.
+    const bodyLimit = options.config.migration.import_max_body_bytes;
+    const declaredLength = c.req.header("Content-Length");
+    if (declaredLength !== undefined) {
+      const declared = Number(declaredLength);
+      if (Number.isFinite(declared) && declared > bodyLimit) {
+        return c.json(
+          { error: "the P2Export body exceeds the import size limit", reason: "TOO_LARGE" },
+          413,
+        );
+      }
+    }
+    let body = Buffer.alloc(0);
+    const rawBody = c.req.raw.body;
+    if (rawBody !== null) {
+      const reader = (rawBody as ReadableStream<Uint8Array>).getReader();
+      const chunks: Buffer[] = [];
+      let received = 0;
+      let oversize = false;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value === undefined || value.byteLength === 0) continue;
+          received += value.byteLength;
+          if (received > bodyLimit) {
+            oversize = true;
+            break;
+          }
+          chunks.push(Buffer.from(value));
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      if (oversize) {
+        // The answer is already decided — cancel the rest of the request
+        // body instead of draining it.
+        await rawBody.cancel().catch(() => undefined);
+        return c.json(
+          { error: "the P2Export body exceeds the import size limit", reason: "TOO_LARGE" },
+          413,
+        );
+      }
+      body = Buffer.concat(chunks);
     }
     let parsed;
     try {

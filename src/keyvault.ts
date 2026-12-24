@@ -26,6 +26,17 @@ import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from "node:
  *   "ciphertext": "<hex, GCM tag appended>"
  * }
  *
+ * The recorded scrypt parameters are VALIDATED and APPLIED on every decrypt
+ * (v0.10.1): Node's crypto.scryptSync only recognises `N` (or `cost`), `r`
+ * and `p` — a lowercase `n` is silently ignored and the default cost used,
+ * so v0.10.0 accidentally worked only because its recorded n (16384) equals
+ * Node's default. Since v0.10.1 the envelope params are the source of
+ * truth: n must be a power of two in [1024, 2^22], r/p integers in
+ * [1, 255], and 128*n*r must stay under a 32 MiB memory cap (Node's
+ * documented scrypt maxmemory) — anything else is rejected as malformed,
+ * and a param rewrite (valid but different) changes the derived key, so GCM
+ * authentication fails.
+ *
  * Passphrase resolution order (README documents this for operators):
  *   1. CACOPHONY_KEY_PASSPHRASE (set and non-empty — an EMPTY value is a
  *      hard error, not a silent fallback);
@@ -40,6 +51,16 @@ export const ENVELOPE_FORMAT = "cacophony.keyvault.v1";
 
 /** scrypt cost parameters — recorded in every envelope so future formats can change them. */
 const SCRYPT = { n: 16384, r: 8, p: 1 } as const;
+const SCRYPT_N_MIN = 1024; // 2^10
+const SCRYPT_N_MAX = 1 << 22; // 2^22 (the 32 MiB memory cap below binds tighter)
+const SCRYPT_MAX_MEMORY = 32 * 1024 * 1024; // the validated 128*n*r cap (Node's documented scrypt maxmemory)
+// Explicit maxmem with headroom: OpenSSL's own accounting needs ~1.25x of
+// 128*n*r (V-blocks on top), and Node's option is `maxmem` — `maxmemory`
+// is silently IGNORED (same bug class as the lowercase `n`). Without the
+// headroom, scryptSync throws a raw RangeError (not a KeyVaultError) for
+// params the validation accepted. The cap above, not this option, is what
+// bounds a crafted envelope: it runs before the KDF.
+const SCRYPT_HEADROOM = 64 * 1024 * 1024;
 const KEY_BYTES = 32; // AES-256
 const SALT_BYTES = 32;
 const IV_BYTES = 12; // GCM standard
@@ -121,7 +142,9 @@ interface Envelope {
 export function encryptJson(payload: unknown, fileName: string, passphrase: string): string {
   const salt = randomBytes(SALT_BYTES);
   const iv = randomBytes(IV_BYTES);
-  const key = scryptSync(passphrase, salt, KEY_BYTES, SCRYPT);
+  // `N` (capital) is what Node's crypto.scrypt recognises — a lowercase `n`
+  // is silently ignored (v0.10.1).
+  const key = scryptSync(passphrase, salt, KEY_BYTES, { N: SCRYPT.n, r: SCRYPT.r, p: SCRYPT.p });
   const cipher = createCipheriv("aes-256-gcm", key, iv);
   cipher.setAAD(aadFor(fileName));
   const ciphertext = Buffer.concat([cipher.update(Buffer.from(JSON.stringify(payload), "utf8")), cipher.final(), cipher.getAuthTag()]);
@@ -133,6 +156,35 @@ export function encryptJson(payload: unknown, fileName: string, passphrase: stri
     ciphertext: ciphertext.toString("hex"),
   };
   return JSON.stringify(envelope, null, 2);
+}
+
+/**
+ * Validate the envelope's recorded scrypt parameters and turn them into
+ * Node option names (v0.10.1). A parameter that is missing, non-integer, out
+ * of range, not a power of two (n), or whose 128*n*r allocation exceeds the
+ * 32 MiB memory cap is rejected as malformed — never silently swapped for
+ * the Node defaults.
+ */
+function scryptOptionsOf(fileName: string, kdf: Envelope["kdf"]): { N: number; r: number; p: number; maxmem: number } {
+  const { n, r, p } = kdf;
+  const invalid = () =>
+    new KeyVaultError(`${fileName} envelope scrypt parameters are invalid (n=${String(n)}, r=${String(r)}, p=${String(p)})`);
+  if (typeof n !== "number" || typeof r !== "number" || typeof p !== "number") {
+    throw invalid();
+  }
+  if (!Number.isSafeInteger(n) || !Number.isSafeInteger(r) || !Number.isSafeInteger(p)) {
+    throw invalid();
+  }
+  if (n < SCRYPT_N_MIN || n > SCRYPT_N_MAX || (n & (n - 1)) !== 0) {
+    throw invalid();
+  }
+  if (r < 1 || r > 255 || p < 1 || p > 255) {
+    throw invalid();
+  }
+  if (128 * n * r > SCRYPT_MAX_MEMORY) {
+    throw invalid();
+  }
+  return { N: n, r, p, maxmem: SCRYPT_HEADROOM };
 }
 
 /** Decrypt a v1 envelope file back into its parsed payload. */
@@ -157,7 +209,11 @@ export function decryptJson(envelopeText: string, fileName: string, passphrase: 
   if (salt.length !== SALT_BYTES || iv.length !== IV_BYTES || data.length <= 16) {
     throw new KeyVaultError(`${fileName} envelope parameters are malformed`);
   }
-  const key = scryptSync(passphrase, salt, KEY_BYTES, envelope.kdf);
+  // The recorded KDF params decide the derived key (v0.10.1): applied, not
+  // assumed — an envelope written with non-default params decrypts with
+  // exactly those, and anything out of range is rejected up front.
+  const kdfOptions = scryptOptionsOf(fileName, envelope.kdf);
+  const key = scryptSync(passphrase, salt, KEY_BYTES, kdfOptions);
   const tag = data.subarray(data.length - 16);
   const body = data.subarray(0, data.length - 16);
   const decipher = createDecipheriv("aes-256-gcm", key, iv);

@@ -19,7 +19,7 @@ roadmap; josata targets the same spec).
 The name: polyphony is many voices agreeing; cacophony is your own noise in
 the mix. Your home, your rules, your noise.
 
-> **Status: v0.10.0, milestone M1 done (+ eight bugfix rounds) + the M2 slices +
+> **Status: v0.10.1, milestone M1 done (+ nine bugfix rounds) + the M2 slices +
 > the first three M3 slices (§12.2.1 identity migration redirects, §12.2
 > account deletion, §12.5/§12.7 data export/import) + server private keys
 > encrypted at rest: outbound s2s federation,
@@ -310,14 +310,17 @@ material stays in dedicated files on purpose: the OP key is deliberately
 separate from the server CA key — different rotation lifetimes, revoking one
 must not force the other. Blob storage stays content-addressed.
 
-## Key encryption at rest (v0.10.0)
+## Key encryption at rest (v0.10.0; KDF handling hardened v0.10.1)
 
 `data/identity.json` (the server CA key) and `data/oidc_key.json` (the OIDC
 provider signing key) are stored as AES-256-GCM envelopes, not plaintext
 JSON: scrypt (N=16384, r=8, p=1) derives the key from your passphrase and a
 per-file random salt, the GCM nonce is random per file, and the AAD binds the
 ciphertext to the envelope format version and the file name — a ciphertext
-swapped between files fails authentication. Public material (the server
+swapped between files fails authentication. The scrypt parameters are recorded
+in every envelope; on decrypt they are validated (n a power of two in
+[1024, 2^22], r/p integers in [1, 255], allocation within a 32 MiB cap) and
+applied exactly as recorded (v0.10.1). Public material (the server
 ID-Cert PEM, the JWKS `x`) is inside the encrypted payload, but everything
 the network serves is unchanged after migration: same cert, same serial, same
 OIDC `kid`.
@@ -423,7 +426,32 @@ boots with it. There is no passphrase recovery mechanism — by design.
 - **Profiles**: §3.4 profile IDs have no routes in any implementation yet —
   tracked as an open question, not scheduled.
 
-## Design notes / known limitations (v0.10.0)
+## Design notes / known limitations (v0.10.1)
+
+- **v0.10.1 bugfix round** (two fixes, both regression-tested; 4 new smoke
+  checks, 268 total).
+  - **keyvault KDF parameters were neither applied nor validated.** The
+    envelope's recorded scrypt params were passed to Node as `{n,r,p}` —
+    `crypto.scryptSync` only recognises `N` (or `cost`), so the lowercase
+    `n` was silently ignored and Node's default cost was used; v0.10.0
+    worked only by the accident that 16384 == the default. Now the params
+    are passed explicitly (`N`, `r`, `p`, and `maxmem` — note that Node
+    silently ignores a `maxmemory` option) and validated up front (n must
+    be a power of two in [1024, 2^22]; r/p integers in [1, 255]; the
+    128*n*r allocation within a 32 MiB cap), so an envelope written with
+    non-default params decrypts with exactly those, an invalid param set
+    is rejected as malformed before any KDF work, a valid-but-different
+    rewrite fails GCM authentication (indistinguishable from a wrong
+    passphrase), and existing v0.10.0 envelopes (n=16384, r=8, p=1) read
+    unchanged.
+  - **the §12.7 import body cap was checked after buffering.**
+    `import_max_body_bytes` was compared against the body only after
+    `arrayBuffer()` had read all of it. Now an honest oversized
+    Content-Length answers 413 before any body byte is read, and a lying
+    or absent Content-Length is capped while streaming — the rest of the
+    request body is cancelled, never buffered. Proven by raw-socket probes
+    that declare a 32 MiB body but never finish sending: v0.10.0 would
+    hang waiting for the full body, v0.10.1 answers 413 immediately.
 
 - **v0.10.0: server private keys encrypted at rest.** `identity.json` and
   `oidc_key.json` become AES-256-GCM envelopes (scrypt N=16384/r=8/p=1 with
