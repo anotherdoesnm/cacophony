@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+import type { EventBus } from "../events/bus.js";
+import type { Store } from "../storage/db.js";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -15,8 +17,6 @@ import {
 import { join } from "node:path";
 import type { ResourceAccessProperties, ResourceInformation } from "../types.js";
 import { parseFid } from "../types.js";
-import type { EventBus } from "../events/bus.js";
-import type { Store } from "../storage/db.js";
 
 interface ResourceMeta {
   rid: string;
@@ -280,6 +280,82 @@ export class RawrStore {
         if (existsSync(blobPath)) unlinkSync(blobPath);
       }
     }
+  }
+
+  /** §12.5 export (v0.9.0): full metadata of every resource the actor owns —
+   * RID, content hash, size, access properties and Content-Type — exactly
+   * what the archive builder needs. Read-only. */
+  listMetaForExport(fid: string): Array<{
+    rid: string;
+    sha256: string;
+    size: number;
+    access: ResourceAccessProperties;
+    contentType?: string;
+  }> {
+    const rows = this.db.prepare("SELECT * FROM resources WHERE owner_fid = ? ORDER BY rid").all(fid) as Array<Record<string, unknown>>;
+    return rows.map((row) => {
+      const meta = this.rowToMeta(row);
+      const result: { rid: string; sha256: string; size: number; access: ResourceAccessProperties; contentType?: string } = {
+        rid: meta.rid,
+        sha256: meta.sha256,
+        size: meta.size,
+        access: meta.access,
+      };
+      if (meta.contentType !== undefined) result.contentType = meta.contentType;
+      return result;
+    });
+  }
+
+  /** Read a raw blob by content hash — export streams the stored bytes. */
+  blobBytes(sha256: string): Buffer {
+    const blobPath = join(this.blobsDir, sha256);
+    if (!existsSync(blobPath)) {
+      throw new RawrError("blob file missing for a referenced resource", 500);
+    }
+    return readFileSync(blobPath);
+  }
+
+  /** §12.7 import (v0.9.0): existing row for a RID (any owner) — conflict
+   * resolution is the route's job; this is a pure read. */
+  peekResource(rid: string): { ownerFid: string; sha256: string; size: number } | null {
+    const row = this.db.prepare("SELECT owner_fid, sha256, size FROM resources WHERE rid = ?").get(rid) as
+      | Record<string, unknown>
+      | undefined;
+    if (row === undefined) return null;
+    return { ownerFid: String(row["owner_fid"]), sha256: String(row["sha256"]), size: Number(row["size"]) };
+  }
+
+  /** §12.7 import: ensure the blob file exists (content-addressed, idempotent)
+   * and return its sha256. Written BEFORE the import transaction — an orphan
+   * blob on rollback is harmless because nothing references it. */
+  ensureBlob(body: Uint8Array): string {
+    const sha256 = createHash("sha256").update(body).digest("hex");
+    const blobPath = join(this.blobsDir, sha256);
+    if (!existsSync(blobPath)) {
+      const tmp = `${blobPath}.tmp-${process.pid}-${Date.now()}`;
+      writeFileSync(tmp, body, { mode: 0o600 });
+      renameSync(tmp, blobPath);
+      chmodSync(blobPath, 0o600);
+    }
+    return sha256;
+  }
+
+  /** §12.7 import: insert the resource row (no quota check, no event — the
+   * import route validates upfront and owns the transaction + events). */
+  importResourceRow(
+    rid: string,
+    sha256: string,
+    size: number,
+    access: ResourceAccessProperties,
+    fid: string,
+    contentType?: string,
+  ): void {
+    this.db
+      .prepare(
+        `INSERT INTO resources (rid, sha256, size, owner_fid, created_at, access, content_type)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(rid, sha256, size, fid, Math.floor(Date.now() / 1000), JSON.stringify(access), contentType ?? null);
   }
 
   delete(rid: string, fid: string): void {

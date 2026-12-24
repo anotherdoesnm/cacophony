@@ -36,7 +36,9 @@ export type CacophonyEvent =
   | { kind: "migration.redirect.extern.withdrawn"; fid: string; sourceFid: string }
   | { kind: "migration.redirect.followed"; fid: string; targetFid: string }
   | { kind: "keytrial.completed.local"; fid: string; serialNumber: number }
-  | { kind: "account.deleted"; fid: string };
+  | { kind: "account.deleted"; fid: string }
+  | { kind: "migration.export.delivered"; fid: string; resources: number }
+  | { kind: "migration.import.completed"; fid: string; resources: number; skipped: number };
 
 type Listener = (event: CacophonyEvent) => void;
 

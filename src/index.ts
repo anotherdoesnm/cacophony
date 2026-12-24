@@ -31,6 +31,7 @@ import { SensitiveNonceStore, makeSensitiveValidator } from "./oidc/sensitive.js
 import { UpstreamIdp } from "./oidc/upstream.js";
 import { Store } from "./storage/db.js";
 import { runAccountCli } from "./cli.js";
+import { dataRoute } from "./routes/data.js";
 import { VERSION } from "./version.js";
 import { resolve } from "node:path";
 import { mkdirSync, chmodSync } from "node:fs";
@@ -146,6 +147,9 @@ async function main(): Promise<void> {
   app.route("/", coreRoute(config, identity, sessions, foreignSessions, federation, events, actorCerts, keyTrials, sensitive, redirects, deletedAccounts));
   // §12.2.1 identity migration: redirect establishment/removal routes.
   app.route("/", migrationRoute(config, sessions, foreignSessions, redirects, federation, events, actorCerts, keyTrials));
+  // §12.5/§12.7 data export/import (v0.9.0): GET /data (key-trial gate) and
+  // POST /migration/data (sensitive-action gate, atomic import).
+  app.route("/", dataRoute({ config, store, sessions, foreignSessions, actorCerts, keyTrials, rawr, events, sensitive }));
   // §12.2 account deletion (v0.8.0): DELETE /account — sensitive action,
   // transactional sweep, surviving source-redirects answer 308 afterwards.
   app.route("/", accountRoute({

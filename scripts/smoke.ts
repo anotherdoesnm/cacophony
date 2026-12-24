@@ -55,6 +55,8 @@ import { join } from "node:path";
 import * as x509 from "@peculiar/x509";
 import { X509Certificate, createPublicKey, createHash, randomBytes, verify as verifySignature, generateKeyPairSync, createSign } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
+import { gzipSync, gunzipSync } from "node:zlib";
+import { buildTar, parseTar } from "../src/migration/p2export.js";
 import { hashPassword } from "../src/auth/accounts.js";
 import { WebSessionStore } from "../src/auth/websessions.js";
 import { DeviceGrantStore } from "../src/routes/device.js";
@@ -292,16 +294,20 @@ interface FlowOptions {
   password?: string;
   stopAtCode?: boolean;
   clientHint?: string;
+  /** The v0.9.0 import block logs into the home-a instance, whose default
+   * redirect allowlist differs from the main smoke config. */
+  redirectUri?: string;
 }
 
 /** Drive the full browser authorization code flow against the embedded OP. */
 async function runFlow(base: string, opts: FlowOptions): Promise<FlowResult> {
   const jar = opts.jar;
   const { verifier, challenge } = pkcePair();
+  const redirectUri = opts.redirectUri ?? REDIRECT_URI;
   const params = new URLSearchParams({
     response_type: "code",
     client_id: CLIENT_ID,
-    redirect_uri: REDIRECT_URI,
+    redirect_uri: redirectUri,
     scope: opts.scope ?? "openid profile",
     code_challenge: challenge,
     code_challenge_method: "S256",
@@ -368,7 +374,7 @@ async function runFlow(base: string, opts: FlowOptions): Promise<FlowResult> {
     callbackError = parsed.get("error");
   } else if (res.status === 302) {
     const loc = res.headers.get("location") ?? "";
-    if (!loc.startsWith(REDIRECT_URI)) {
+    if (!loc.startsWith(redirectUri)) {
       throw new Error(`authorize redirected to unexpected location: ${loc}`);
     }
     const parsed = new URL(loc).searchParams;
@@ -401,7 +407,7 @@ async function runFlow(base: string, opts: FlowOptions): Promise<FlowResult> {
       grant_type: "authorization_code",
       code,
       client_id: CLIENT_ID,
-      redirect_uri: REDIRECT_URI,
+      redirect_uri: redirectUri,
       code_verifier: verifier,
       ...(opts.clientHint !== undefined ? { client_hint: opts.clientHint } : {}),
     }).toString(),
@@ -440,7 +446,7 @@ async function main(): Promise<void> {
   const dataDir = mkdtempSync(join(tmpdir(), "cacophony-smoke-"));
   const dataDir2 = mkdtempSync(join(tmpdir(), "cacophony-smoke2-"));
   const dataDir3 = mkdtempSync(join(tmpdir(), "cacophony-smoke3-"));
-  console.log(`\ncacophony smoke test v0.8.1 (data: ${dataDir}, home-a: ${dataDir2}, upstream: ${dataDir3})\n`);
+  console.log(`\ncacophony smoke test v0.9.0 (data: ${dataDir}, home-a: ${dataDir2}, upstream: ${dataDir3})\n`);
 
   // Ports first: the main instance's [s2s.host_overrides] must point at the
   // home-a instance and the stub server, so their ports need to be known
@@ -3689,6 +3695,374 @@ async function main(): Promise<void> {
         afterReuseJson.filter((entry) => entry.invalidatedAt === undefined).length === 1,
       `issue=${issueW2.status} redir=${afterReuse.status} certs=${Array.isArray(afterReuseJson) ? afterReuseJson.length : "?"}`,
     );
+
+    // --- v0.9.0: data export/import (spec §12.5 + §12.7) --------------------------
+    // Export: helena (HSAT + recorded key trial over her live cert) pulls a
+    // tar.gz; the archive carries her RawR files, ACLs, ID-Certs and the empty
+    // messages/crypt_certs placeholders. Import: the SAME archive travels to
+    // the home-a instance (restarted for this block) into bootstrapadmin's
+    // account behind the §6.6 sensitive gate — byte-identical resources, ACLs
+    // preserved, idempotent re-import, RID conflicts answered per §7.3.1.
+    const expNoteBody = "export note body v1";
+    const expNoteUpload = await fetch(`${core}/resource/export-note.txt?resourceAccessProperties=${accessPublic}`, {
+      method: "POST",
+      headers: { ...persAuth, "Content-Type": "text/plain" },
+      body: expNoteBody,
+    });
+    const expAccess = encodeURIComponent(JSON.stringify({ private: true, public: false, allowlist: ["bootstrapadmin@homea.test"] }));
+    const expPicBody = randomBytes(64); // "unknown" binary, but a known image/jxl type
+    const expPicUpload = await fetch(`${core}/resource/export-pic-a17f?resourceAccessProperties=${expAccess}`, {
+      method: "POST",
+      headers: { ...persAuth, "Content-Type": "image/jxl" },
+      body: expPicBody,
+    });
+    check(
+      "export setup: helena uploads a public note and a private image/jxl resource (204)",
+      expNoteUpload.status === 204 && expPicUpload.status === 204,
+      `note=${expNoteUpload.status} pic=${expPicUpload.status}`,
+    );
+
+    // A recorded key trial over the CURRENT live cert — the /data gate.
+    const expChal = await fetch(`${core}/session/auth`);
+    const expTrialJson = (await expChal.json()) as { trial?: string };
+    const expSig = Buffer.from(
+      await crypto.subtle.sign("Ed25519", keys.privateKey, Buffer.from(expTrialJson.trial!, "utf8")),
+    ).toString("hex");
+    const expCompletion = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signature: expSig, fid: migHelenaFid, serialNumber: migSerialCurrent }),
+    });
+    const expHeader = JSON.stringify([{ signature: expSig, fid: migHelenaFid, serialNumber: migSerialCurrent }]);
+    const exportResp = await fetch(`${core}/data`, { headers: { ...persAuth, "X-P2-core-keytrial": expHeader } });
+    const expDisposition = exportResp.headers.get("content-disposition") ?? "";
+    const exportBody = Buffer.from(await exportResp.arrayBuffer());
+    check(
+      "GET /data with HSAT + recorded key trial -> 200 tar.gz (§12.5/§12.7)",
+      expCompletion.status === 200 &&
+        exportResp.status === 200 &&
+        (exportResp.headers.get("content-type") ?? "") === "application/gzip" &&
+        /^attachment; filename="export\d{20}-helena@cacophony\.test\.tar\.gz"$/.test(expDisposition) &&
+        exportBody[0] === 0x1f && exportBody[1] === 0x8b,
+      `completion=${expCompletion.status} status=${exportResp.status} type=${exportResp.headers.get("content-type")} disp=${expDisposition.slice(0, 80)}`,
+    );
+
+    // Archive contents: messages/crypt_certs placeholders, byte-exact rawr
+    // files (the extensionless RID got .jxl appended), the p2al mapping and
+    // every stored ID-Cert as parseable PEM.
+    const expTarEntries = parseTar(gunzipSync(exportBody));
+    const expFiles = new Map(expTarEntries.filter((e) => e.type === "file").map((e) => [e.name, e.data] as const));
+    const expP2al = JSON.parse((expFiles.get("rawr/access_properties.p2al") ?? Buffer.from("[]")).toString("utf8")) as Array<Record<string, { private?: boolean; public?: boolean; allowlist?: string[] }>>;
+    const expPemCount = [...expFiles.keys()].filter((n) => n.startsWith("certs/")).length;
+    const expPemsParse = [...expFiles.entries()]
+      .filter(([n]) => n.startsWith("certs/"))
+      .every(([, data]) => new X509Certificate(data.toString("utf8")).serialNumber !== undefined);
+    const expP2alNote = expP2al.find((entry) => Object.keys(entry)[0] === "export-note.txt");
+    const expP2alPic = expP2al.find((entry) => Object.keys(entry)[0] === "export-pic-a17f.jxl");
+    check(
+      "archive: messages.p2mb + crypt_certs.p2epk are empty JSON arrays; rawr files byte-identical (RID got .jxl)",
+      expFiles.get("messages.p2mb")?.toString("utf8") === "[]" &&
+        expFiles.get("crypt_certs.p2epk")?.toString("utf8") === "[]" &&
+        expFiles.get("rawr/export-note.txt")?.toString("utf8") === expNoteBody &&
+        Buffer.compare(expFiles.get("rawr/export-pic-a17f.jxl") ?? Buffer.alloc(0), expPicBody) === 0,
+      `messages=${expFiles.get("messages.p2mb")?.toString("utf8")} note=${expFiles.get("rawr/export-note.txt")?.toString("utf8").slice(0, 20)} pic=${expFiles.get("rawr/export-pic-a17f.jxl")?.length}`,
+    );
+    check(
+      "archive: access_properties.p2al carries per-RID ACLs; certs/ has parseable PEM ID-Certs",
+      expP2alNote?.["export-note.txt"]?.private === false &&
+        expP2alNote?.["export-note.txt"]?.public === true &&
+        expP2alPic?.["export-pic-a17f.jxl"]?.private === true &&
+        (expP2alPic?.["export-pic-a17f.jxl"]?.allowlist ?? []).includes("bootstrapadmin@homea.test") &&
+        expPemCount >= 1 && expPemsParse,
+      `p2al=${JSON.stringify(expP2al).slice(0, 120)} certs=${expPemCount}`,
+    );
+
+    // The gate: no key trial -> 401; a completion that is someone else's,
+    // superseded, or expired -> 403 (same gate semantics as /migration/redirect).
+    const exportNoTrial = await fetch(`${core}/data`, { headers: persAuth });
+    const exportForeignTrial = await fetch(`${core}/data`, {
+      headers: { ...persAuth, "X-P2-core-keytrial": JSON.stringify([{ signature: sigM2Hex, fid: `helena@${HOME_A}`, serialNumber: Number(serialA) }]) },
+    });
+    const exportStaleTrial = await fetch(`${core}/data`, {
+      headers: { ...persAuth, "X-P2-core-keytrial": JSON.stringify([{ signature: migSigHex, fid: migHelenaFid, serialNumber: migSerial }]) },
+    });
+    check(
+      "GET /data without a key trial -> 401; with someone else's / superseded-serial completion -> 403",
+      exportNoTrial.status === 401 && exportForeignTrial.status === 403 && exportStaleTrial.status === 403,
+      `no=${exportNoTrial.status} foreign=${exportForeignTrial.status} stale=${exportStaleTrial.status}`,
+    );
+    // Expired trial: the same recorded completion, its trial row aged out.
+    const ageTrialDb = new DatabaseSync(dbPath);
+    ageTrialDb.prepare("UPDATE key_trials SET expires = 1 WHERE trial = ?").run(expTrialJson.trial!);
+    ageTrialDb.close();
+    const exportExpiredTrial = await fetch(`${core}/data`, { headers: { ...persAuth, "X-P2-core-keytrial": expHeader } });
+    check("GET /data with an EXPIRED trial completion -> 403 (§12.4.2)", exportExpiredTrial.status === 403, `status=${exportExpiredTrial.status}`);
+
+    // Import side: restart home-a (killed during the v0.7.1 persistence
+    // block) — its db still holds the bootstrapadmin account and its identity.
+    const child2b = spawn("npx", ["tsx", "src/index.ts"], {
+      cwd: join(import.meta.dirname, ".."),
+      detached: true,
+      env: {
+        ...child2Env,
+        CACOPHONY_DATA: dataDir2,
+        CACOPHONY_PORT: String(port2),
+        CACOPHONY_DOMAIN: HOME_A,
+        CACOPHONY_DEV_LOGIN: "1",
+        CACOPHONY_ADMIN_USERNAME: "bootstrapadmin",
+        CACOPHONY_ADMIN_PASSWORD: "bootstrap-pass-123",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    child2b.stdout!.setEncoding("utf8");
+    child2b.stderr!.setEncoding("utf8");
+    await waitForServer(child2b);
+    const devCore = `${devBase}/.p2/core/v1`;
+    const adminFlow = await runFlow(devBase, {
+      jar: new CookieJar(),
+      username: "bootstrapadmin",
+      password: "bootstrap-pass-123",
+      state: "import-login",
+      redirectUri: "http://127.0.0.1/callback",
+    });
+    const adminHsat = adminFlow.tokenJson["hsat"] as string;
+    const adminAuth = { Authorization: `Bearer ${adminHsat}` };
+    check(
+      "import setup: home-a restarted, bootstrapadmin login mints an HSAT",
+      typeof adminHsat === "string" && adminHsat.length > 0,
+      `len=${(adminHsat ?? "").length}`,
+    );
+
+    // §6.6 gate on POST /migration/data: 401 challenge, 403 on a bad proof.
+    const impChallenge = await fetch(`${devCore}/migration/data`, { method: "POST", headers: adminAuth });
+    const impChallengeJson = (await impChallenge.json()) as { type?: string; nonce?: string; max_auth_age?: number };
+    const impGarbage = await fetch(`${devCore}/migration/data`, {
+      method: "POST",
+      headers: { ...adminAuth, "X-P2-Sensitive-Solution": "not.a.jwt" },
+    });
+    check(
+      "POST /migration/data without proof -> 401 sensitive_action_required; malformed proof -> 403 (§6.6)",
+      impChallenge.status === 401 &&
+        impChallengeJson.type === "sensitive_action_required" &&
+        (impChallengeJson.nonce ?? "").length >= 32 &&
+        impGarbage.status === 403,
+      `challenge=${impChallenge.status} nonce=${(impChallengeJson.nonce ?? "").length} garbage=${impGarbage.status}`,
+    );
+
+    // Foreign Bearer: import happens at the new home server's own account.
+    const impChalForeign = await fetch(`${core}/session/auth`);
+    const impTrialForeign = ((await impChalForeign.json()) as { trial?: string }).trial!;
+    const impSigForeign = Buffer.from(
+      await crypto.subtle.sign("Ed25519", csrA.keys.privateKey, Buffer.from(impTrialForeign, "utf8")),
+    ).toString("hex");
+    const impCompleteForeign = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signature: impSigForeign, fid: `helena@${HOME_A}`, serialNumber: Number(serialA) }),
+    });
+    const impForeignFsat = ((await impCompleteForeign.json()) as { fsat?: string }).fsat;
+    const importForeign = await fetch(`${core}/migration/data`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${impForeignFsat}` },
+    });
+    check(
+      "POST /migration/data with a foreign FSAT -> 403 (import is for local accounts, §12.5)",
+      impCompleteForeign.status === 200 && importForeign.status === 403,
+      `completion=${impCompleteForeign.status} import=${importForeign.status}`,
+    );
+
+    // The genuine import: fresh re-auth proof + the exported archive bytes.
+    const impProof = await runFlow(devBase, {
+      jar: new CookieJar(),
+      username: "bootstrapadmin",
+      password: "bootstrap-pass-123",
+      nonce: impChallengeJson.nonce!,
+      prompt: "login",
+      maxAge: "0",
+      state: "import-proof",
+      redirectUri: "http://127.0.0.1/callback",
+    });
+    const importResp = await fetch(`${devCore}/migration/data`, {
+      method: "POST",
+      headers: { ...adminAuth, "Content-Type": "application/gzip", "X-P2-Sensitive-Solution": impProof.idToken },
+      body: new Uint8Array(exportBody),
+    });
+    const importText = await importResp.text();
+    check(
+      "POST /migration/data with a valid proof + the export archive -> 202, empty body (§12.5 step 4)",
+      importResp.status === 202 && importText === "",
+      `status=${importResp.status} body=${importText.slice(0, 60)}`,
+    );
+
+    // Byte fidelity + ACL: the public note reads anonymously; the private
+    // image is 404 for strangers and byte-identical for the owner, with the
+    // exported access properties preserved.
+    const impNoteRead = await fetch(`${devCore}/resource/export-note.txt`);
+    const impPicAnon = await fetch(`${devCore}/resource/export-pic-a17f.jxl`);
+    const impPicRead = await fetch(`${devCore}/resource/export-pic-a17f.jxl`, { headers: adminAuth });
+    const impPicInfoResp = await fetch(`${devCore}/resource/export-pic-a17f.jxl/info/`, { headers: adminAuth });
+    const impPicInfo = ((await impPicInfoResp.json().catch(() => [])) as Array<{
+      access?: { private?: boolean; public?: boolean; allowlist?: string[] };
+    }>)[0];
+    check(
+      "imported resources: public note byte-identical anonymously; private image ambiguous-404 for strangers, byte-identical for the owner",
+      impNoteRead.status === 200 && (await impNoteRead.arrayBuffer().then((b) => Buffer.from(b).toString("utf8"))) === expNoteBody &&
+        impPicAnon.status === 404 &&
+        impPicRead.status === 200 &&
+        Buffer.compare(Buffer.from(await impPicRead.arrayBuffer()), expPicBody) === 0,
+      `note=${impNoteRead.status} anonPic=${impPicAnon.status} ownerPic=${impPicRead.status}`,
+    );
+    check(
+      "imported resource keeps the exported access properties (private + allowlist, §12.7 p2al)",
+      impPicInfo?.access?.private === true && impPicInfo?.access?.public === false && (impPicInfo?.access?.allowlist ?? []).includes("bootstrapadmin@homea.test"),
+      JSON.stringify(impPicInfo?.access),
+    );
+
+    // Re-import of the same archive is idempotent: 202, no duplicate rows.
+    // (A FRESH challenge each time — sensitive nonces are single-use, §6.6.)
+    const impChal2 = await fetch(`${devCore}/migration/data`, { method: "POST", headers: adminAuth });
+    const impChal2Json = (await impChal2.json()) as { nonce?: string };
+    const impProof2 = await runFlow(devBase, {
+      jar: new CookieJar(),
+      username: "bootstrapadmin",
+      password: "bootstrap-pass-123",
+      nonce: impChal2Json.nonce!,
+      prompt: "login",
+      maxAge: "0",
+      state: "import-proof-2",
+      redirectUri: "http://127.0.0.1/callback",
+    });
+    const reimportResp = await fetch(`${devCore}/migration/data`, {
+      method: "POST",
+      headers: { ...adminAuth, "Content-Type": "application/gzip", "X-P2-Sensitive-Solution": impProof2.idToken },
+      body: new Uint8Array(exportBody),
+    });
+    const adminListRaw = (await (await fetch(`${devCore}/resource/resources?limit=500`, { headers: adminAuth })).json().catch(() => [])) as Array<{ resourceInformation?: { resourceId?: string } }>;
+    const adminRids = adminListRaw.map((r) => r.resourceInformation?.resourceId ?? "");
+    check(
+      "re-importing the same archive -> 202 idempotent (identical RIDs skipped, no duplicates)",
+      reimportResp.status === 202 &&
+        adminRids.filter((rid) => rid === "export-note.txt").length === 1 &&
+        adminRids.filter((rid) => rid === "export-pic-a17f.jxl").length === 1,
+      `status=${reimportResp.status} note=${adminRids.filter((rid) => rid === "export-note.txt").length} pic=${adminRids.filter((rid) => rid === "export-pic-a17f.jxl").length}`,
+    );
+
+    // RID conflicts per §7.3.1 — and the import is all-or-nothing: a conflict
+    // anywhere leaves NO partial rows behind. The crafted archive also carries
+    // a fresh file to prove the rollback.
+    const craftArchive = (files: Array<{ name: string; data: Buffer }>): Buffer =>
+      gzipSync(buildTar(files.map((f) => ({ name: f.name, data: f.data }))));
+    // Sensitive nonces are single-use (§6.6) — every import POST needs its own
+    // challenge + re-auth proof, even the ones that will fail on the archive.
+    const freshImportProof = async (): Promise<Record<string, string>> => {
+      const chal = await fetch(`${devCore}/migration/data`, { method: "POST", headers: adminAuth });
+      const chalJson = (await chal.json()) as { nonce?: string };
+      const proof = await runFlow(devBase, {
+        jar: new CookieJar(),
+        username: "bootstrapadmin",
+        password: "bootstrap-pass-123",
+        nonce: chalJson.nonce!,
+        prompt: "login",
+        maxAge: "0",
+        state: `import-${randomBytes(4).toString("hex")}`,
+        redirectUri: "http://127.0.0.1/callback",
+      });
+      return { "X-P2-Sensitive-Solution": proof.idToken };
+    };
+    const impChal3 = await fetch(`${devCore}/migration/data`, { method: "POST", headers: adminAuth });
+    const impChal3Json = (await impChal3.json()) as { nonce?: string };
+    const impProof3 = await runFlow(devBase, {
+      jar: new CookieJar(),
+      username: "bootstrapadmin",
+      password: "bootstrap-pass-123",
+      nonce: impChal3Json.nonce!,
+      prompt: "login",
+      maxAge: "0",
+      state: "import-proof-3",
+      redirectUri: "http://127.0.0.1/callback",
+    });
+    const impProofHeader = { "X-P2-Sensitive-Solution": impProof3.idToken };
+    const clashUpload = await fetch(`${devCore}/resource/clash.txt?resourceAccessProperties=${accessPublic}`, {
+      method: "POST",
+      headers: { ...adminAuth, "Content-Type": "text/plain" },
+      body: "already here",
+    });
+    const clashImport = await fetch(`${devCore}/migration/data`, {
+      method: "POST",
+      headers: { ...adminAuth, "Content-Type": "application/gzip", ...impProofHeader },
+      body: new Uint8Array(craftArchive([
+        { name: "messages.p2mb", data: Buffer.from("[]", "utf8") },
+        { name: "rawr/clash.txt", data: Buffer.from("clashing content v9", "utf8") },
+        { name: "rawr/fresh-file.txt", data: Buffer.from("fresh content", "utf8") },
+        { name: "rawr/access_properties.p2al", data: Buffer.from(JSON.stringify([
+          { "clash.txt": { private: false, public: true } },
+          { "fresh-file.txt": { private: false, public: true } },
+        ]), "utf8") },
+        { name: "crypt_certs.p2epk", data: Buffer.from("[]", "utf8") },
+      ])),
+    });
+    const freshAfterClash = await fetch(`${devCore}/resource/fresh-file.txt`);
+    check(
+      "self-owned RID with different content -> 409 DUPLICATE_RID; the import is atomic (fresh file NOT partially imported)",
+      clashUpload.status === 204 && clashImport.status === 409 && freshAfterClash.status === 404,
+      `upload=${clashUpload.status} import=${clashImport.status} fresh=${freshAfterClash.status}`,
+    );
+
+    // A RID owned by ANOTHER actor: the ambiguous 404 (§7.3.1).
+    const homeaHelenLogin = await fetch(`${devBase}/.p2/dev/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fid: `helena@${HOME_A}` }),
+    });
+    const homeaHelenAuth = { Authorization: `Bearer ${((await homeaHelenLogin.json()) as { hsat?: string }).hsat}` };
+    const stolenUpload = await fetch(`${devCore}/resource/stolen.txt?resourceAccessProperties=${accessPublic}`, {
+      method: "POST",
+      headers: { ...homeaHelenAuth, "Content-Type": "text/plain" },
+      body: "hers",
+    });
+    const stolenImport = await fetch(`${devCore}/migration/data`, {
+      method: "POST",
+      headers: { ...adminAuth, "Content-Type": "application/gzip", ...(await freshImportProof()) },
+      body: new Uint8Array(craftArchive([
+        { name: "messages.p2mb", data: Buffer.from("[]", "utf8") },
+        { name: "rawr/stolen.txt", data: Buffer.from("mine now", "utf8") },
+        { name: "rawr/access_properties.p2al", data: Buffer.from(JSON.stringify([
+          { "stolen.txt": { private: false, public: true } },
+        ]), "utf8") },
+      ])),
+    });
+    check(
+      "RID owned by another actor -> ambiguous 404, never a reveal (§7.3.1)",
+      stolenUpload.status === 204 && stolenImport.status === 404,
+      `upload=${stolenUpload.status} import=${stolenImport.status}`,
+    );
+
+    // Malformed archives: not gzip, gzip-not-tar, non-empty messages. Each
+    // POST consumes its own single-use proof (§6.6), so they all carry a
+    // fresh one — the failures below are archive-side, not proof-side.
+    const badNotGzip = await fetch(`${devCore}/migration/data`, {
+      method: "POST",
+      headers: { ...adminAuth, "Content-Type": "application/gzip", ...(await freshImportProof()) },
+      body: "this is not a gzip stream",
+    });
+    const badNotTar = await fetch(`${devCore}/migration/data`, {
+      method: "POST",
+      headers: { ...adminAuth, "Content-Type": "application/gzip", ...(await freshImportProof()) },
+      body: new Uint8Array(gzipSync(Buffer.from("just some gzip payload, not a tarball", "utf8"))),
+    });
+    const badMessages = await fetch(`${devCore}/migration/data`, {
+      method: "POST",
+      headers: { ...adminAuth, "Content-Type": "application/gzip", ...(await freshImportProof()) },
+      body: new Uint8Array(craftArchive([
+        { name: "messages.p2mb", data: Buffer.from('[{"idCert":"-----BEGIN CERTIFICATE-----","messages":[]}]', "utf8") },
+      ])),
+    });
+    check(
+      "malformed imports -> 400: non-gzip, gzip-of-not-tar, non-empty message batches",
+      badNotGzip.status === 400 && badNotTar.status === 400 && badMessages.status === 400,
+      `notGzip=${badNotGzip.status} notTar=${badNotTar.status} messages=${badMessages.status}`,
+    );
+    killTree(child2b);
 
     // --- on-disk state (v0.6.0: one SQLite db, 0600) ---------------------------------
     const dbMode = statSync(dbPath).mode & 0o777;

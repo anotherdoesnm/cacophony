@@ -19,10 +19,10 @@ roadmap; josata targets the same spec).
 The name: polyphony is many voices agreeing; cacophony is your own noise in
 the mix. Your home, your rules, your noise.
 
-> **Status: v0.8.1, milestone M1 done (+ seven bugfix rounds) + the M2 slices +
-> the first two M3 slices (§12.2.1 identity migration redirects, §12.2
-> account deletion): outbound s2s federation, device authorization flow,
-> SQLite metadata, upstream external IdP mode.** Multi-account capable but still single-tenant
+> **Status: v0.9.0, milestone M1 done (+ seven bugfix rounds) + the M2 slices +
+> the first three M3 slices (§12.2.1 identity migration redirects, §12.2
+> account deletion, §12.5/§12.7 data export/import): outbound s2s federation,
+> device authorization flow, SQLite metadata, upstream external IdP mode.** Multi-account capable but still single-tenant
 > oriented, not audited, spec is a beta and will change. Do not feed it your
 > production identity yet.
 
@@ -342,10 +342,17 @@ must not force the other. Blob storage stays content-addressed.
   ~~account deletion (§12.2)~~ — **done in v0.8.0** (DELETE /account,
   sensitive action, transactional sweep; surviving source-redirects answer
   308, target-side redirects are dropped, resources/certs/sessions are
-  removed with the account, and a re-registered FID starts clean). Still
+  removed with the account, and a re-registered FID starts clean).
+  ~~§12.5/§12.7 export/import~~ — **done in v0.9.0** (GET /data behind the
+  key-trial gate builds the §12.7 tar.gz — RawR files with extensions when
+  the Content-Type is known, access_properties.p2al, certs/ PEMs, empty
+  messages/crypt_certs placeholders; POST /migration/data behind the §6.6
+  sensitive gate imports atomically — idempotent re-import, 409 on own RID
+  with different content, ambiguous 404 on a foreign-owned RID). Still
   open in M3: gateway events over the event-bus seam (spec §10 opcodes; MQTT
   upstream proposal pending — see polyphony discussions), RawR previews,
-  §12.3 re-signing, §12.4 batches, §12.5/§12.7 export/import.
+  §12.3 re-signing, §12.4 batches (both blocked on a message layer — see the
+  v0.9.0 design note).
 - **Conformance**: run [stimmgabel](https://codeberg.org/polyphony/stimmgabel)
   against issued certs/signatures once it is ready; re-audit on every spec
   bump (beta.16 audit done in v0.3.0 — see below). Interop re-check
@@ -366,7 +373,43 @@ must not force the other. Blob storage stays content-addressed.
 - **Profiles**: §3.4 profile IDs have no routes in any implementation yet —
   tracked as an open question, not scheduled.
 
-## Design notes / known limitations (v0.8.1)
+## Design notes / known limitations (v0.9.0)
+
+- **v0.9.0 M3 slice: data export/import (spec §12.5 + §12.7).** Export:
+  `GET /.p2/core/v1/data` (route per the audited OpenAPI beta.13; the current
+  typespec composes both routes under `/migration/data` — prose defers to the
+  API docs, we keep beta.13) requires a Bearer HSAT plus `X-P2-core-keytrial`
+  with a server-RECORDED, unexpired completion over the actor's live ID-Cert —
+  the exact gate of `POST /migration/redirect` (missing header → 401, rejected
+  completion → 403). The export is synchronous and in-memory; the OpenAPI's
+  204+Retry-After variant never happens. The archive: `export<20 digits>-<fid>
+  .tar.gz`, `messages.p2mb` = `[]` (no message layer), `rawr/<rid>` (a known
+  Content-Type appends its extension unless the RID already ends in one),
+  `rawr/access_properties.p2al` keyed by file names, `certs/*.pem` (all stored
+  ID-Certs), `crypt_certs.p2epk` = `[]` (no encrypted key material). The
+  served file name IS the resource identifier on the target server — §12.7's
+  own example URI includes the `.jxl` extension, so import never strips
+  extensions. Import: `POST /.p2/core/v1/migration/data` — a §6.6 sensitive
+  action (401 challenge → proof → 403), all-or-nothing (validated, conflicts
+  and quota resolved BEFORE any write; rows in one transaction; blobs are
+  written before it and an orphan on rollback is harmless because they are
+  content-addressed and unreferenced). Re-importing the same archive is
+  idempotent (identical self-owned RIDs skipped); a self-owned RID with
+  different content is 409 DUPLICATE_RID; a RID owned by another actor is
+  the ambiguous 404 (§7.3.1). Non-empty `messages.p2mb` or `crypt_certs.p2epk`
+  → 400: this server has no message layer (migrate via §12.3 re-signing) and
+  no §9.8 encrypted-key storage — refusing beats silently dropping data.
+  Imported certs are PEM-validated but NOT registered as issued certificates:
+  the new home server issues its own; §12.7 leaves the import semantics of
+  `certs/` open (flagged in the conformance audit). 16 new smoke checks cover
+  export contents, both gates, cross-instance import with byte-identical
+  resources and preserved ACLs, idempotent re-import, both conflict kinds,
+  all-or-nothing rollback and malformed archives.
+- **Why not §12.3/§12.4 next**: re-signing and message batches are defined
+  over stored MESSAGES ("message batches of all messages sent by the user");
+  cacophony deliberately has no message store yet, so both are shelved until
+  a message layer exists. §12.5 export/import only needs static data, which
+  is exactly what RawR holds — hence the order.
 
 - **v0.8.1 bugfix round** (external review of v0.8.0, regression-tested;
   227 checks kept green + 3 new):

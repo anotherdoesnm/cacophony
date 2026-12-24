@@ -1,6 +1,6 @@
 {
   "name": "cacophony",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "description": "An independent polyproto-core home server with built-in OIDC (WACF), RawR, SQLite metadata, s2s federation, the §6.10 device flow and upstream external IdP mode",
   "type": "module",
   "license": "MPL-2.0",
