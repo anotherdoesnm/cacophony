@@ -49,7 +49,7 @@ import "reflect-metadata";
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:net";
 import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, statSync, existsSync, mkdirSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, statSync, existsSync, mkdirSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import * as x509 from "@peculiar/x509";
@@ -64,6 +64,7 @@ import { Store } from "../src/storage/db.js";
 import { FederationClient, S2sError } from "../src/s2s/federation.js";
 import { RawrStore } from "../src/rawr/store.js";
 import { EventBus } from "../src/events/bus.js";
+import { readEncryptedJson, readPassphrase, decryptJson, loadOrCreateSecret, KeyVaultError, writeEncryptedJson } from "../src/keyvault.js";
 
 const OID_UID = "0.9.2342.19200300.100.1.1";
 const OID_CN = "2.5.4.3";
@@ -448,7 +449,11 @@ async function main(): Promise<void> {
   const dataDir = mkdtempSync(join(tmpdir(), "cacophony-smoke-"));
   const dataDir2 = mkdtempSync(join(tmpdir(), "cacophony-smoke2-"));
   const dataDir3 = mkdtempSync(join(tmpdir(), "cacophony-smoke3-"));
-  console.log(`\ncacophony smoke test v0.9.0 (data: ${dataDir}, home-a: ${dataDir2}, upstream: ${dataDir3})\n`);
+  // v0.10.0: every spawned instance (main, home-a, upstream, restarts) inherits
+  // the key passphrase from THIS process env — encrypted key material at rest.
+  const SMOKE_KEY_PASSPHRASE = "smoke-key-passphrase-v10";
+  process.env["CACOPHONY_KEY_PASSPHRASE"] = SMOKE_KEY_PASSPHRASE;
+  console.log(`\ncacophony smoke test v0.10.0 (data: ${dataDir}, home-a: ${dataDir2}, upstream: ${dataDir3})\n`);
 
   // Ports first: the main instance's [s2s.host_overrides] must point at the
   // home-a instance and the stub server, so their ports need to be known
@@ -2431,8 +2436,10 @@ async function main(): Promise<void> {
     //    notBefore/notAfter in the past) and seeded straight into actor_certs.
     const ghostFid = "ghost@cacophony.test";
     const ghostKeys = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]))!;
-    const identityJson = JSON.parse(readFileSync(join(dataDir, "identity.json"), "utf8")) as { privateKeyJwk: JsonWebKey };
-    const caKey = await crypto.subtle.importKey("jwk", identityJson.privateKeyJwk, { name: "Ed25519" }, true, ["sign"]);
+    // v0.10.0: identity.json is an encrypted envelope on disk — the CA key is
+    // recovered with the smoke passphrase for the ghost-cert crafting below.
+    const identityPlain = readEncryptedJson(join(dataDir, "identity.json"), "identity.json", SMOKE_KEY_PASSPHRASE) as { privateKeyJwk: JsonWebKey };
+    const caKey = await crypto.subtle.importKey("jwk", identityPlain.privateKeyJwk, { name: "Ed25519" }, true, ["sign"]);
     const GHOST_SERIAL = "7f3a9c01";
     const ghostCert = await x509.X509CertificateGenerator.create({
       serialNumber: GHOST_SERIAL,
@@ -4277,6 +4284,211 @@ async function main(): Promise<void> {
       `created=${blobFirst.created} repeat=${blobAgain.created} released=${blobGone}`,
     );
     rmSync(tarTmpDir, { recursive: true, force: true });
+
+    // --- v0.10.0: private keys encrypted at rest (identity.json, oidc_key.json) --
+    // All live instances booted with CACOPHONY_KEY_PASSPHRASE in their env;
+    // every restart in this suite already proved a same-passphrase reboot.
+    // Here: on-disk envelopes carry no PEM/JWK-private material; the envelope
+    // holds the LIVE server identity; wrong/absent passphrase and tampered
+    // envelopes fail closed; plaintext -> encrypted migration keeps cert,
+    // serial and OIDC kid byte-identical; the passphrase-file path enforces
+    // 0600; and the dev opt-out keeps working (it booted the plaintext
+    // instance below).
+    const vaultDirs = [dataDir, dataDir2, dataDir3];
+    const envelopeOk = vaultDirs.every((dir) =>
+      ["identity.json", "oidc_key.json"].every((name) => {
+        const text = readFileSync(join(dir, name), "utf8");
+        const mode = statSync(join(dir, name)).mode & 0o777;
+        return (
+          text.includes('"cacophony.keyvault.v1"') &&
+          !text.includes("privateKeyJwk") &&
+          !text.includes("-----BEGIN") &&
+          mode === 0o600
+        );
+      }),
+    );
+    check(
+      "v0.10.0: identity.json + oidc_key.json of all three instances are v1 envelopes (no PEM/private JWK on disk, 0600)",
+      envelopeOk,
+      `envelopes=${envelopeOk}`,
+    );
+
+    // The encrypted envelope holds the LIVE identity: the served server
+    // ID-Cert equals the cert decrypted from disk.
+    const liveServerCert = ((await (await fetch(`${core}/idcert/server`)).json()) as { idCertPem?: string }).idCertPem ?? "";
+    const identityOnDisk = readEncryptedJson(join(dataDir, "identity.json"), "identity.json", SMOKE_KEY_PASSPHRASE) as {
+      certPem?: string;
+    };
+    check(
+      "v0.10.0: the envelope on disk decrypts to the live server identity (cert PEM byte-identical)",
+      identityOnDisk.certPem === liveServerCert,
+      `match=${identityOnDisk.certPem === liveServerCert}`,
+    );
+
+    // Vault unit: passphrase resolution (empty env var, permissive file mode,
+    // missing file, 0600 file with trailing newline) + tamper/wrong-pass and
+    // in-place plaintext migration.
+    const unitVaultDir = mkdtempSync(join(tmpdir(), "cacophony-smoke-vault-"));
+    const expectKeyVaultError = async (fn: () => unknown, pattern: RegExp): Promise<boolean> => {
+      try {
+        const result = fn();
+        if (result instanceof Promise) await result;
+        return false;
+      } catch (error) {
+        return error instanceof KeyVaultError && pattern.test(error.message);
+      }
+    };
+    const passFile = join(unitVaultDir, "passphrase.txt");
+    writeFileSync(passFile, "file-pass-9\n");
+    chmodSync(passFile, 0o600);
+    const unitPassFile = readPassphrase({ CACOPHONY_KEY_PASSPHRASE_FILE: passFile } as NodeJS.ProcessEnv);
+    chmodSync(passFile, 0o644);
+    check(
+      "v0.10.0 unit: readPassphrase — 0600 file (newline stripped) works; 0644 file, missing file, empty env var all fail closed; none set -> null",
+      unitPassFile === "file-pass-9" &&
+        (await expectKeyVaultError(() => readPassphrase({ CACOPHONY_KEY_PASSPHRASE_FILE: passFile } as NodeJS.ProcessEnv), /0600/)) &&
+        (await expectKeyVaultError(() => readPassphrase({ CACOPHONY_KEY_PASSPHRASE_FILE: join(unitVaultDir, "nope") } as NodeJS.ProcessEnv), /does not exist/)) &&
+        (await expectKeyVaultError(() => readPassphrase({ CACOPHONY_KEY_PASSPHRASE: "" } as NodeJS.ProcessEnv), /empty/)) &&
+        readPassphrase({} as NodeJS.ProcessEnv) === null,
+      `file=${unitPassFile}`,
+    );
+
+    const vaultPath = join(unitVaultDir, "identity.json");
+    writeEncryptedJson(vaultPath, "identity.json", { privateKeyJwk: { kty: "OKP", d: "unit-secret-d" }, certPem: "x" }, "pass-1");
+    const vaultTampered = JSON.parse(readFileSync(vaultPath, "utf8")) as { ciphertext: string };
+    vaultTampered.ciphertext = vaultTampered.ciphertext.slice(0, -2) + (vaultTampered.ciphertext.slice(-1) === "a" ? "b" : "a");
+    check(
+      "v0.10.0 unit: wrong passphrase, tampered ciphertext and a swapped AAD/file binding all fail closed",
+      (await expectKeyVaultError(() => decryptJson(readFileSync(vaultPath, "utf8"), "identity.json", "pass-2"), /could not be decrypted/)) &&
+        (await expectKeyVaultError(() => decryptJson(JSON.stringify(vaultTampered), "identity.json", "pass-1"), /could not be decrypted/)) &&
+        (await expectKeyVaultError(() => decryptJson(readFileSync(vaultPath, "utf8"), "oidc_key.json", "pass-1"), /not a .* envelope/)),
+      "all three rejected",
+    );
+
+    const migUnitPath = join(unitVaultDir, "oidc_key.json");
+    writeFileSync(migUnitPath, JSON.stringify({ privateKeyJwk: { kty: "OKP", d: "plain-d", x: "px" } }));
+    const migUnit = await loadOrCreateSecret<Record<string, unknown>>({
+      path: migUnitPath,
+      fileName: "oidc_key.json",
+      passphrase: "pass-1",
+      create: async () => { throw new Error("create must not run"); },
+    });
+    const migUnitAgain = await loadOrCreateSecret<Record<string, unknown>>({
+      path: migUnitPath,
+      fileName: "oidc_key.json",
+      passphrase: "pass-1",
+      create: async () => { throw new Error("create must not run"); },
+    });
+    const migUnitText = readFileSync(migUnitPath, "utf8");
+    check(
+      "v0.10.0 unit: plaintext secret migrates in place once (payload preserved, plaintext gone); encrypted + no passphrase / plaintext + no passphrase fail closed",
+      migUnit.migrated === true && migUnitAgain.migrated === false &&
+        migUnitAgain.value["privateKeyJwk"] !== undefined &&
+        migUnitText.includes('"cacophony.keyvault.v1"') && !migUnitText.includes("plain-d") &&
+        (await expectKeyVaultError(async () => { await loadOrCreateSecret({ path: migUnitPath, fileName: "oidc_key.json", passphrase: null, create: async () => ({}) }); }, /encrypted at rest/)) &&
+        (await expectKeyVaultError(async () => { await loadOrCreateSecret({ path: vaultPath, fileName: "identity.json", passphrase: null, create: async () => ({}) }); }, /no passphrase was provided/)),
+      `migrated=${migUnit.migrated} again=${migUnitAgain.migrated}`,
+    );
+    rmSync(unitVaultDir, { recursive: true, force: true });
+
+    // E2E plaintext -> encrypted migration on a real instance: boot the dev
+    // opt-out (plaintext keys), capture cert + kid, reboot WITH a passphrase
+    // (in-place migration), then reboot again (encrypted, no re-migration).
+    const migData = mkdtempSync(join(tmpdir(), "cacophony-smoke-keyvault-"));
+    const migPort = await freePort();
+    const migBase = `http://127.0.0.1:${migPort}`;
+    const plainEnv = { ...process.env } as Record<string, string | undefined>;
+    delete plainEnv["CACOPHONY_KEY_PASSPHRASE"];
+    delete plainEnv["CACOPHONY_KEY_PASSPHRASE_UNENCRYPTED"];
+    const migChildPlain = spawn("npx", ["tsx", "src/index.ts"], {
+      cwd: join(import.meta.dirname, ".."),
+      detached: true,
+      env: { ...plainEnv, CACOPHONY_DATA: migData, CACOPHONY_PORT: String(migPort), CACOPHONY_KEY_PASSPHRASE_UNENCRYPTED: "1" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    migChildPlain.stdout!.setEncoding("utf8");
+    migChildPlain.stderr!.setEncoding("utf8");
+    await waitForServer(migChildPlain);
+    const migCertBefore = ((await (await fetch(`${migBase}/.p2/core/v1/idcert/server`)).json()) as { idCertPem?: string }).idCertPem ?? "";
+    const migKidBefore = (((await (await fetch(`${migBase}/.well-known/jwks.json`)).json()) as { keys?: Array<Record<string, unknown>> }).keys?.[0]?.["kid"] ?? "") as string;
+    const migPlainIdentity = readFileSync(join(migData, "identity.json"), "utf8");
+    killTree(migChildPlain);
+
+    const encEnv = { ...process.env, CACOPHONY_DATA: migData, CACOPHONY_PORT: String(migPort) } as Record<string, string | undefined>;
+    delete encEnv["CACOPHONY_KEY_PASSPHRASE_UNENCRYPTED"];
+    const migChildEnc = spawn("npx", ["tsx", "src/index.ts"], {
+      cwd: join(import.meta.dirname, ".."),
+      detached: true,
+      env: encEnv,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    migChildEnc.stdout!.setEncoding("utf8");
+    migChildEnc.stderr!.setEncoding("utf8");
+    const migEncLogs: string[] = [];
+    migChildEnc.stdout!.on("data", (chunk: string) => migEncLogs.push(chunk));
+    await waitForServer(migChildEnc);
+    const migCertAfter = ((await (await fetch(`${migBase}/.p2/core/v1/idcert/server`)).json()) as { idCertPem?: string }).idCertPem ?? "";
+    const migKidAfter = (((await (await fetch(`${migBase}/.well-known/jwks.json`)).json()) as { keys?: Array<Record<string, unknown>> }).keys?.[0]?.["kid"] ?? "") as string;
+    const migEncIdentity = readFileSync(join(migData, "identity.json"), "utf8");
+    check(
+      "v0.10.0: plaintext -> encrypted migration preserves the server identity (cert PEM + OIDC kid unchanged; plaintext contained private JWK, envelope does not)",
+      migPlainIdentity.includes("privateKeyJwk") &&
+        !migEncIdentity.includes("privateKeyJwk") &&
+        migEncIdentity.includes('"cacophony.keyvault.v1"') &&
+        migCertBefore === migCertAfter &&
+        migKidBefore === migKidAfter &&
+        migEncLogs.join("").includes("identity.json migrated") &&
+        migEncLogs.join("").includes("oidc_key.json migrated"),
+      `plainBefore=${migPlainIdentity.includes("privateKeyJwk")} encAfter=${migEncIdentity.includes('"cacophony.keyvault.v1"')} cert=${migCertBefore === migCertAfter} kid=${migKidBefore === migKidAfter}`,
+    );
+    killTree(migChildEnc);
+
+    // Reboot on the now-encrypted dir with the same passphrase: boots fine and
+    // identity is STILL the same (restart + no re-migration).
+    const migChildEnc2 = spawn("npx", ["tsx", "src/index.ts"], {
+      cwd: join(import.meta.dirname, ".."),
+      detached: true,
+      env: encEnv,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    migChildEnc2.stdout!.setEncoding("utf8");
+    migChildEnc2.stderr!.setEncoding("utf8");
+    await waitForServer(migChildEnc2);
+    const migCertRestart = ((await (await fetch(`${migBase}/.p2/core/v1/idcert/server`)).json()) as { idCertPem?: string }).idCertPem ?? "";
+    check(
+      "v0.10.0: restart of an encrypted data dir with the same passphrase boots and keeps the identity",
+      migCertRestart === migCertBefore,
+      `cert=${migCertRestart === migCertBefore}`,
+    );
+    killTree(migChildEnc2);
+
+    // Fail-closed boots on the encrypted dir: wrong passphrase, absent
+    // passphrase, empty passphrase — each exits non-zero with a [keyvault]
+    // operator message, never a stack trace.
+    const failBoot = (env: Record<string, string | undefined>): { code: number | null; err: string } => {
+      const res = spawnSync("npx", ["tsx", "src/index.ts"], {
+        cwd: join(import.meta.dirname, ".."),
+        env: { ...env, CACOPHONY_DATA: migData, CACOPHONY_PORT: String(migPort) } as NodeJS.ProcessEnv,
+        encoding: "utf8",
+        timeout: 90_000,
+      });
+      return { code: res.status, err: res.stderr ?? "" };
+    };
+    const wrongEnv = { ...encEnv, CACOPHONY_KEY_PASSPHRASE: "wrong-passphrase-x" };
+    const absentEnv = { ...encEnv } as Record<string, string | undefined>;
+    delete absentEnv["CACOPHONY_KEY_PASSPHRASE"];
+    const emptyEnv = { ...encEnv, CACOPHONY_KEY_PASSPHRASE: "" };
+    const wrongBoot = failBoot(wrongEnv);
+    const absentBoot = failBoot(absentEnv);
+    const emptyBoot = failBoot(emptyEnv);
+    check(
+      "v0.10.0: wrong passphrase, absent passphrase, empty passphrase all fail closed at startup ([keyvault] message, non-zero exit)",
+      wrongBoot.code !== 0 && /\[keyvault\].*could not be decrypted/.test(wrongBoot.err) &&
+        absentBoot.code !== 0 && /\[keyvault\].*no passphrase/.test(absentBoot.err) &&
+        emptyBoot.code !== 0 && /\[keyvault\].*empty/.test(emptyBoot.err),
+      `wrong=${wrongBoot.code} absent=${absentBoot.code} empty=${emptyBoot.code}`,
+    );
+    rmSync(migData, { recursive: true, force: true });
 
     killTree(child2b);
 

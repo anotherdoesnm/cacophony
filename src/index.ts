@@ -26,6 +26,7 @@ import { deviceRoute, DeviceGrantStore } from "./routes/device.js";
 import { UserStore, bootstrapAdmin } from "./auth/accounts.js";
 import { WebSessionStore, LoginRateLimiter } from "./auth/websessions.js";
 import { ensureOidcKey } from "./oidc/keys.js";
+import { readPassphrase, KeyVaultError } from "./keyvault.js";
 import { oidcProvider } from "./oidc/provider.js";
 import { SensitiveNonceStore, makeSensitiveValidator } from "./oidc/sensitive.js";
 import { UpstreamIdp } from "./oidc/upstream.js";
@@ -44,6 +45,31 @@ async function main(): Promise<void> {
   }
   const config = loadConfig();
   const dataDir = resolve(config.server.data_dir);
+  // v0.10.0: private keys (identity.json, oidc_key.json) are encrypted at
+  // rest. The passphrase comes from CACOPHONY_KEY_PASSPHRASE or
+  // CACOPHONY_KEY_PASSPHRASE_FILE (0600) — never from argv, never logged.
+  // No passphrase and no explicit dev opt-out = fail closed at startup.
+  let keyPassphrase: string | null;
+  try {
+    keyPassphrase = readPassphrase();
+  } catch (error) {
+    console.error(`[keyvault] ${(error as KeyVaultError).message}`);
+    process.exit(1);
+  }
+  if (keyPassphrase === null) {
+    if (process.env["CACOPHONY_KEY_PASSPHRASE_UNENCRYPTED"] !== "1") {
+      console.error(
+        "[keyvault] no passphrase provided: server private keys are encrypted at rest since v0.10.0.\n" +
+          "  Set CACOPHONY_KEY_PASSPHRASE or CACOPHONY_KEY_PASSPHRASE_FILE (a 0600 file) to encrypt keys —\n" +
+          "  existing plaintext identity.json/oidc_key.json are migrated automatically on boot.\n" +
+          "  Development-only opt-out (plaintext keys, NOT for anything exposed): CACOPHONY_KEY_PASSPHRASE_UNENCRYPTED=1",
+      );
+      process.exit(1);
+    }
+    console.warn(
+      "[keyvault] CACOPHONY_KEY_PASSPHRASE_UNENCRYPTED=1: server private keys are stored UNENCRYPTED (development opt-out)",
+    );
+  }
   // The data dir holds private key material, HSATs and password hashes:
   // 0700, created with it and healed for pre-0.3.1 installs.
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
@@ -56,7 +82,7 @@ async function main(): Promise<void> {
   // Key material (identity.json, oidc_key.json) and blobs/ stay files.
   const store = new Store(dataDir);
 
-  const identity = await ensureServerIdentity(dataDir, config.server.domain);
+  const identity = await ensureServerIdentity(dataDir, config.server.domain, keyPassphrase);
   const sessions = new SessionStore(store, events);
   const foreignSessions = new ForeignSessionStore(store, events);
   // Outbound s2s federation client (spec §5.2/§6.8/§9.6): fetches + verifies
@@ -105,7 +131,7 @@ async function main(): Promise<void> {
   );
   const webSessions = new WebSessionStore(store, config.auth.web_session_ttl_s);
   const limiter = new LoginRateLimiter(config.auth.login_rate_limit_max, config.auth.login_rate_limit_window_s);
-  const oidcKey = await ensureOidcKey(dataDir);
+  const oidcKey = await ensureOidcKey(dataDir, keyPassphrase);
   const sensitiveNonces = new SensitiveNonceStore(store, config.auth.challenge_ttl_s);
   const sensitive = {
     issueChallenge: (fid: string, hsat: string) => ({
@@ -216,6 +242,12 @@ async function main(): Promise<void> {
   );
 }
 main().catch((error) => {
+  // Key material errors (wrong passphrase, tampered envelope) fail closed
+  // with a clean, operator-readable message — no stack trace.
+  if (error instanceof KeyVaultError) {
+    console.error(`[keyvault] ${error.message}`);
+    process.exit(1);
+  }
   console.error("fatal:", error);
   process.exit(1);
 });

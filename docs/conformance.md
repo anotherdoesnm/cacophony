@@ -4,7 +4,7 @@ SPDX-FileCopyrightText: 2026 Cacophony contributors
 SPDX-License-Identifier: MPL-2.0
 -->
 
-# Cacophony v0.9.1 — polyproto-core v1.0-beta.16 conformance audit
+# Cacophony v0.10.0 — polyproto-core v1.0-beta.16 conformance audit
 
 Audited against **beta.16** of the polyproto-core specification
 (polyproto.org, `docs/protocols/core.md` of the
@@ -33,9 +33,10 @@ the upstream auto-provision occupancy check to the localpart actually
 chosen. v0.7.0 starts M3 with the §12.2.1 identity-migration redirect slice
 (dual confirmation, local key-trial completions, 307s). Every
 new behavior is covered by the smoke suite
-(now 196 checks, including a full cross-instance key trial, the §6.10 device
-flow through to a device ID-Cert, the upstream-IdP browser login, and the
-§12.2.1 redirect flow across two instances in both confirmation orders).
+(now 264 checks, including a full cross-instance key trial, the §6.10 device
+flow through to a device ID-Cert, the upstream-IdP browser login, the
+§12.2.1 redirect flow across two instances in both confirmation orders, the
+§12.5/§12.7 export/import slice and the encrypted-key-matrix boots).
 
 Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 **prose > SDK > stale OpenAPI** and note the discrepancy below.
@@ -139,6 +140,22 @@ Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 | `GET/POST /userinfo` | OP access token or HSAT (the home server is the OP); standard claims. |
 | `GET/POST /logout` | CSRF-protected browser-session teardown. |
 
+## Operational hardening (beyond the spec)
+
+- **Server private keys encrypted at rest (v0.10.0).** `identity.json` and
+  `oidc_key.json` are AES-256-GCM envelopes: scrypt (N=16384, r=8, p=1,
+  per-file random salt) key derivation, random 12-byte nonce per file, AAD
+  bound to the envelope format version and the file name (a ciphertext
+  swapped between files fails authentication). Passphrase via
+  `CACOPHONY_KEY_PASSPHRASE` or `CACOPHONY_KEY_PASSPHRASE_FILE` (0600; env
+  wins when both set); no passphrase in argv, none logged. Fail closed at
+  startup: empty/absent passphrase, wrong passphrase, corrupted or tampered
+  envelope, permissive passphrase-file mode. A legacy plaintext data dir
+  migrates on the first passphrase-bearing boot (atomic temp+fsync+rename,
+  0600) with cert/serial/OIDC kid unchanged; explicit dev opt-out
+  `CACOPHONY_KEY_PASSPHRASE_UNENCRYPTED=1` (documented, loud warning).
+  8 smoke checks (264 total). Nothing the spec defines changes on the wire.
+
 ## Known spec-drift decisions (prose beta.16 vs SDK vs beta.13-era OpenAPI)
 
 1. `/.well-known/polyproto-core` second field: `oidc_discovery` (prose) vs
@@ -187,15 +204,16 @@ Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 
 ## Not yet implemented (routes without handlers)
 
-`/abuse`, `/data` (export), `/gateway`, `/key/server`,
+`/abuse`, `/gateway`, `/key/server`,
 `/messages*` (re-signing), `/services*`,
 `/session/idcert/extern`, `/session/keymaterial*`, SCIM `/scim/v2/*`,
 profile routes — milestones M2/M3; see README for the plan. (`/device/authorize`
 and `/device/token` are implemented — see the §6.10 row; `/migration/redirect`
-and `/redirect/extern` are implemented — see the §12.2.1 row.)
+and `/redirect/extern` are implemented — see the §12.2.1 row; `/data` and
+`/migration/data` are implemented — see the §12.5/§12.7 row.)
 
 stimmgabel (the ecosystem conformance test suite) is not published yet —
-`npm run smoke` (196 checks) remains the executable conformance control, plus
+`npm run smoke` (264 checks) remains the executable conformance control, plus
 `scripts/openssl_check.ts` for DER-level inspection of issued certificates.
 The M2 slice is smoke-tested across two live cacophony instances (the actor's
 home server issues the real cert; the authenticating server fetches and

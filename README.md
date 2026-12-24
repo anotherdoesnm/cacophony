@@ -19,9 +19,10 @@ roadmap; josata targets the same spec).
 The name: polyphony is many voices agreeing; cacophony is your own noise in
 the mix. Your home, your rules, your noise.
 
-> **Status: v0.9.1, milestone M1 done (+ eight bugfix rounds) + the M2 slices +
+> **Status: v0.10.0, milestone M1 done (+ eight bugfix rounds) + the M2 slices +
 > the first three M3 slices (§12.2.1 identity migration redirects, §12.2
-> account deletion, §12.5/§12.7 data export/import): outbound s2s federation,
+> account deletion, §12.5/§12.7 data export/import) + server private keys
+> encrypted at rest: outbound s2s federation,
 > device authorization flow, SQLite metadata, upstream external IdP mode.** Multi-account capable but still single-tenant
 > oriented, not audited, spec is a beta and will change. Do not feed it your
 > production identity yet.
@@ -222,8 +223,9 @@ implemented yet).
 ```sh
 npm install
 cp cacophony.example.toml cacophony.toml   # edit domain/public_base_url/credentials
+export CACOPHONY_KEY_PASSPHRASE='long-random-secret'   # required since v0.10.0
 npm run dev                                # serves http://127.0.0.1:8477
-npm run smoke                              # 209-check end-to-end beta.16 conformance test
+npm run smoke                              # 264-check end-to-end beta.16 conformance test
 ```
 
 Bootstrap the first account on an empty data dir:
@@ -292,8 +294,10 @@ data/                # 0700
 │                         # actor_certs (ID-Cert registry, v0.7.1),
 │                         # key_trials + completions (§4.6, v0.7.1), redirects,
 │                         # deleted_accounts (§12.2 308 switch, v0.8.0)
-├── identity.json          # server CA key (JWK) + server ID-Cert (0600)
-├── oidc_key.json          # Ed25519 OP signing key for ID tokens (0600)
+├── identity.json          # server CA key + server ID-Cert — encrypted at rest
+│                         # (AES-256-GCM envelope, v0.10.0; 0600)
+├── oidc_key.json          # Ed25519 OP signing key for ID tokens — encrypted at
+│                         # rest (same envelope format, v0.10.0; 0600)
 ├── *.json.imported        # pre-0.6.0 JSON stores, kept after the one-shot import
 └── blobs/<sha256>         # content-addressed blobs, deduplicated (0600, dir 0700)
 ```
@@ -305,6 +309,52 @@ to `<name>.json.imported` (kept for forensics; the import is idempotent). Key
 material stays in dedicated files on purpose: the OP key is deliberately
 separate from the server CA key — different rotation lifetimes, revoking one
 must not force the other. Blob storage stays content-addressed.
+
+## Key encryption at rest (v0.10.0)
+
+`data/identity.json` (the server CA key) and `data/oidc_key.json` (the OIDC
+provider signing key) are stored as AES-256-GCM envelopes, not plaintext
+JSON: scrypt (N=16384, r=8, p=1) derives the key from your passphrase and a
+per-file random salt, the GCM nonce is random per file, and the AAD binds the
+ciphertext to the envelope format version and the file name — a ciphertext
+swapped between files fails authentication. Public material (the server
+ID-Cert PEM, the JWKS `x`) is inside the encrypted payload, but everything
+the network serves is unchanged after migration: same cert, same serial, same
+OIDC `kid`.
+
+**Providing the passphrase** (never on the command line — argv is visible in
+`ps`; the value is never logged):
+
+1. `CACOPHONY_KEY_PASSPHRASE` — the passphrase directly (convenient, but
+   readable via `/proc/<pid>/environ` by the same user; prefer the file).
+2. `CACOPHONY_KEY_PASSPHRASE_FILE` — path to a regular file, **mode 0600**
+   (group/other bits → the server refuses to start), containing the
+   passphrase; one trailing newline is tolerated.
+
+The env variable takes priority when both are set. Errors, all fatal at
+startup (fail closed): passphrase set but empty; file missing/unreadable,
+mode too open, or empty; no passphrase at all; wrong passphrase; a corrupted
+or tampered envelope (GCM authentication failure).
+
+**First boot / migration**: a fresh data dir writes the two keys already
+encrypted. An existing plaintext `identity.json`/`oidc_key.json` is migrated
+on the first boot WITH a passphrase — atomically (temp file + fsync +
+rename, 0600) so a crash mid-migration never leaves a half-written key; the
+plaintext is gone after the rename. The server identity itself does not
+change.
+
+**Development opt-out**: `CACOPHONY_KEY_PASSPHRASE_UNENCRYPTED=1` keeps keys
+in plaintext exactly as pre-v0.10.0 (loud warning at every boot). Without a
+passphrase and without this flag the server refuses to start — it never
+silently continues on open key material.
+
+**Backups**: copy the data dir as before, but the copy is only as good as the
+passphrase — losing it loses the CA key and the OP key (issued actor certs
+keep verifying until expiry via their own copies elsewhere, but no new certs
+can be signed; the server identity and its serial would have to be recreated,
+breaking federation caches). Store the passphrase (or a copy of the 0600
+passphrase file) separately from the backups; test that a restored backup
+boots with it. There is no passphrase recovery mechanism — by design.
 
 ## Roadmap
 
@@ -373,7 +423,26 @@ must not force the other. Blob storage stays content-addressed.
 - **Profiles**: §3.4 profile IDs have no routes in any implementation yet —
   tracked as an open question, not scheduled.
 
-## Design notes / known limitations (v0.9.1)
+## Design notes / known limitations (v0.10.0)
+
+- **v0.10.0: server private keys encrypted at rest.** `identity.json` and
+  `oidc_key.json` become AES-256-GCM envelopes (scrypt N=16384/r=8/p=1 with
+  per-file random salt; random 12-byte nonce; AAD bound to the envelope format
+  version AND the file name — see the dedicated README section for operator
+  usage). Passphrase from `CACOPHONY_KEY_PASSPHRASE` or
+  `CACOPHONY_KEY_PASSPHRASE_FILE` (0600, env wins when both set; empty/absent/
+  wrong/tampered all fail closed at startup with clean operator messages).
+  No passphrases in argv (visible in `ps`) and none in logs. A pre-v0.10.0
+  plaintext data dir migrates on the first passphrase-bearing boot — atomic
+  replace (temp + fsync + rename, 0600), plaintext gone, cert/serial/kid
+  unchanged (regression-tested end-to-end). Explicit dev opt-out:
+  `CACOPHONY_KEY_PASSPHRASE_UNENCRYPTED=1` (plaintext keys + loud warning;
+  documented, not default). The CLI (`account bind-upstream`) never touches key
+  material and needs no passphrase. 8 new smoke checks (264 total): envelopes
+  on disk carry no PEM/private JWK; the decrypted envelope equals the live
+  served cert; passphrase-file/empty/missing/tamper/AAD-swap failures;
+  plaintext→encrypted migration identity preservation; same-passphrase
+  restart; wrong/absent/empty passphrase boots exit non-zero.
 
 - **v0.9.1 bugfix round** (external review of v0.9.0, all regression-tested;
   the USTAR long-name bug). A USTAR header's name field holds 100 bytes, but

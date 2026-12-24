@@ -19,6 +19,6 @@ const csr = await x509.Pkcs10CertificateRequestGenerator.create({
   signingAlgorithm: { name: "Ed25519" },
 });
 const dataDir = mkdtempSync(join(tmpdir(), "cacophony-openssl-"));
-const identity = await ensureServerIdentity(dataDir, "cacophony.test");
+const identity = await ensureServerIdentity(dataDir, "cacophony.test", null);
 const issued = await issueActorIdCert(identity, csr.toString("pem"), "cacophony.test", { validityDays: 365 });
 console.log(issued.pem);

@@ -2,9 +2,10 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
+import { loadOrCreateSecret } from "../keyvault.js";
 
 /** JWK with OKP/Ed25519 parameters; `d` present only in the private form. */
 export interface OidcKeyJwk extends Record<string, unknown> {
@@ -32,30 +33,40 @@ export interface OidcSigningKey {
 
 /**
  * Ed25519 signing key for the embedded OIDC provider, persisted at
- * data/oidc_key.json with 0600. Kept separate from the server identity key
+ * data/oidc_key.json. Kept separate from the server identity key
  * (identity.json) on purpose: the CA key signs ID-Certs, this key signs
  * OIDC JWTs — different lifetimes, different rotation, revocation of one
  * must not force the other.
+ *
+ * v0.10.0: encrypted at rest (AES-256-GCM + scrypt, src/keyvault.ts) when a
+ * passphrase is provided; a legacy plaintext oidc_key.json is migrated in
+ * place (kid unchanged); passphrase === null only in the documented dev
+ * opt-out mode.
  */
-export async function ensureOidcKey(dataDir: string): Promise<OidcSigningKey> {
+export async function ensureOidcKey(dataDir: string, passphrase: string | null): Promise<OidcSigningKey> {
   mkdirSync(dataDir, { recursive: true });
   const path = join(dataDir, KEY_FILE);
 
-  let stored: StoredOidcKey;
-  if (existsSync(path)) {
-    stored = JSON.parse(readFileSync(path, "utf-8")) as StoredOidcKey;
-  } else {
-    const pair = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
-      "sign",
-      "verify",
-    ])) as CryptoKeyPair;
-    const privateJwk = (await crypto.subtle.exportKey("jwk", pair.privateKey)) as OidcKeyJwk;
-    const publicJwk = (await crypto.subtle.exportKey("jwk", pair.publicKey)) as OidcKeyJwk;
-    const kid = await keyId(publicJwk);
-    stored = { privateKeyJwk: privateJwk, publicKeyJwk: publicJwk, kid, createdAt: Date.now() };
-    writeFileSync(path, JSON.stringify(stored, null, 2));
-    chmodSync(path, 0o600);
-    console.log(`[oidc] generated new Ed25519 signing key (kid ${kid})`);
+  const { value: stored, created, migrated } = await loadOrCreateSecret<StoredOidcKey>({
+    path,
+    fileName: KEY_FILE,
+    passphrase,
+    create: async () => {
+      const pair = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, [
+        "sign",
+        "verify",
+      ])) as CryptoKeyPair;
+      const privateJwk = (await crypto.subtle.exportKey("jwk", pair.privateKey)) as OidcKeyJwk;
+      const publicJwk = (await crypto.subtle.exportKey("jwk", pair.publicKey)) as OidcKeyJwk;
+      const kid = await keyId(publicJwk);
+      return { privateKeyJwk: privateJwk, publicKeyJwk: publicJwk, kid, createdAt: Date.now() };
+    },
+  });
+  if (created) {
+    console.log(`[oidc] generated new Ed25519 signing key (kid ${stored.kid})`);
+  }
+  if (migrated) {
+    console.log(`[keyvault] oidc_key.json migrated to an encrypted envelope (kid unchanged)`);
   }
 
   const privateKey = await crypto.subtle.importKey("jwk", stored.privateKeyJwk, { name: "Ed25519" }, true, [
