@@ -179,6 +179,32 @@ export class SessionStore {
     return true;
   }
 
+  /** §9.2 early revocation (v0.11.0): when an actor ID-Cert is revoked, the
+   * server MUST revoke the session associated with the revoked ID-Cert.
+   * "Associated" is precise: the sessions whose CURRENTLY bound certificate
+   * is the revoked serial — the same comparison that decides whether the
+   * requesting session may revoke without the sensitive flow. Renewals keep
+   * the session id but rebind to the new serial, so revoking a superseded
+   * cert leaves the renewed session alive; an "additional" certificate is
+   * bound to no session at all, so revoking it kills none. Returns the number
+   * of revoked sessions. */
+  revokeByCertSerial(fid: string, serialHex: string): number {
+    const rows = this.db
+      .prepare(
+        "SELECT token, session_id FROM sessions WHERE fid = ? AND current_cert_serial = ?",
+      )
+      .all(fid, serialHex) as Array<Record<string, unknown>>;
+    for (const row of rows) {
+      this.db.prepare("DELETE FROM sessions WHERE token = ?").run(String(row["token"]));
+      this.events.publish({
+        kind: "session.revoked",
+        fid,
+        sessionId: (row["session_id"] as string | null) ?? null,
+      });
+    }
+    return rows.length;
+  }
+
   private toRecord(session: StoredSession): SessionRecord {
     const { fid: _fid, token: _token, currentCertSerial: _cs, currentCertPem: _cp, ...record } = session;
     return record;

@@ -106,7 +106,7 @@ Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 | --- | --- | --- |
 | §9.1 renewal = same session id + same keying material; not sensitive; no allowance reset | **yes** | SPKI byte-comparison; session id match is case-insensitive per §3.2; since v0.7.2 the supersession of the previous cert is case-insensitive too (regression-tested: renewal with `SESS-HELENA-1` over `sess-helena-1` leaves exactly one live cert). |
 | §9.1 actor ID-Cert lifetime SHOULD ≤ 60 days | **yes** | Default `cert_validity_days = 60`. |
-| §9.2 early revocation of ID-Certs | **partial** | Session revocation works synchronously (§6.4.1); per-cert revocation as a sensitive action is M2. |
+| §9.2 early revocation of ID-Certs | **yes** (v0.11.0) | **Cacophony-defined route — NOT a spec-fixed path:** the prose fixes the semantics (revocation is a sensitive action; the actor MAY revoke the ID-Cert of the current session without the sensitive flow; the server MUST revoke the associated session; no CRL/OCSP required) but neither the beta.16 prose nor the beta.13-era OpenAPI snapshot defines a route. Cacophony introduces `DELETE /.p2/core/v1/idcert/{serialNumber}` (decimal serial — the same encoding §4.6 completions and `SessionRecord.idCertSerial` use); flagged here and in the drift list so nobody mistakes it for a spec route. Semantics: revoking any certificate other than the current session's own runs the full §6.6 gate (401 challenge → `X-P2-Sensitive-Solution` → 403 on rejection); revoking the certificate that authenticates the request itself — the sign-out analog — needs no proof; the revocation flips `invalidated_at` (idempotent repeat → 204 again), synchronously revokes every session whose currently-bound certificate is the revoked serial (its HSAT answers 401 immediately; a superseded cert's renewed session survives; an unbound "additional" cert kills none), and the dead certificate immediately fails every proof path — a local §4.6 completion cannot be recorded over it, and `X-P2-core-keytrial` presentations referencing it fail the §12.2.1 redirect and §12.5 export gates (all already required a live, non-invalidated cert). `GET /idcert/actor/{fid}` serves it with `invalidatedAt`, and the `cacheSignature` covers that value (§9.6 revocation detection); everything persists in `actor_certs` and survives restarts. **Foreign caches (§9.6):** a foreign server that cached the CacheableIDCert may keep serving it until its `cacheNotValidAfter` — that is the §9.6 design; the next fetch after window expiry sees `invalidatedAt` and the cacheSignature covering it, and our own outbound cache is additionally clamped by the cert's `notAfter` (v0.5.1). The actor's duty to inform other servers before sending further messages is client-side and out of our reach. The server ID-Cert is not addressable (403 — §9.3 key rotation is operator business); another actor's serial is indistinguishable from an unknown one (404); foreign actors revoke at their home server (403). No CRL, no OCSP — the spec explicitly does not require them. 21 new smoke checks; 289 total. |
 | §9.6 CacheableIDCert: `idCertPem`, `invalidatedAt?`, `cacheNotValidBefore/After`, `cacheSignature` | **yes** (issuing + fetching) | Fetched foreign envelopes are verified: cacheSignature under the server key, serial/u64-string rules, window covering "now". Answers are cached until the origin-controlled `cacheNotValidAfter`, clamped by the certificate's own `notAfter` (v0.5.1) so an expired cert cannot be re-served from cache. |
 | §9.6 cacheSignature = Ed25519 (hex) over `"{decimalSerial} {nvb} {nva}[ {invalidatedAt}]"`, single U+0020 separators, u64 timestamps as JSON strings | **yes** | Byte-identical to the SDK's `CacheableIdCert::verify` input; smoke verifies with an independent implementation. |
 | §9.4/§9.5 message signing/verification states | **n/a** | Client-side concerns; the issued certs are verified by the smoke test itself (chain + extensions). |
@@ -214,6 +214,11 @@ Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
     the signature against every outstanding, unexpired, still-unused trial —
     trial uniqueness (§4.6) makes exactly one match possible, and replay of a
     completed trial is thereby impossible.
+14. §9.2 early revocation route: the prose mandates the semantics but fixes
+    no API path (neither the beta.16 prose nor the beta.13-era OpenAPI).
+    `DELETE /idcert/{serialNumber}` is a **Cacophony-defined** route — do not
+    treat it as a spec route; the semantics implemented on it are exactly
+    the spec's.
 
 ## Not yet implemented (routes without handlers)
 
@@ -223,10 +228,11 @@ Where the prose spec, the OpenAPI snapshot and the SDK disagree, we follow
 profile routes — milestones M2/M3; see README for the plan. (`/device/authorize`
 and `/device/token` are implemented — see the §6.10 row; `/migration/redirect`
 and `/redirect/extern` are implemented — see the §12.2.1 row; `/data` and
-`/migration/data` are implemented — see the §12.5/§12.7 row.)
+`/migration/data` are implemented — see the §12.5/§12.7 row; `DELETE
+/idcert/{serialNumber}` is implemented — see the §9.2 row.)
 
 stimmgabel (the ecosystem conformance test suite) is not published yet —
-`npm run smoke` (264 checks) remains the executable conformance control, plus
+`npm run smoke` (289 checks) remains the executable conformance control, plus
 `scripts/openssl_check.ts` for DER-level inspection of issued certificates.
 The M2 slice is smoke-tested across two live cacophony instances (the actor's
 home server issues the real cert; the authenticating server fetches and

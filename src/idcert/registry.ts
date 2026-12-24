@@ -71,6 +71,7 @@ export class ActorCertStore {
   private readonly invalidateBySession: StatementSync;
   private readonly selectAll: StatementSync;
   private readonly removeForFid: StatementSync;
+  private readonly invalidateOneBySerial: StatementSync;
 
   constructor(store: Store) {
     store.db.exec(`
@@ -93,6 +94,14 @@ export class ActorCertStore {
     );
     this.selectAll = store.db.prepare("SELECT fid, pem, serial, session_id, invalidated_at FROM actor_certs ORDER BY fid, id");
     this.removeForFid = store.db.prepare("DELETE FROM actor_certs WHERE fid = ?");
+    // v0.11.0 §9.2 early revocation: the one statement that flips a specific
+    // certificate of the actor to invalidated. Guarded on invalidated_at IS
+    // NULL so a repeat revocation is a clean no-op (idempotency) and a
+    // racing second revocation loses cleanly. The serial is the stored hex
+    // string; matching is exact (serials are unique server-wide).
+    this.invalidateOneBySerial = store.db.prepare(
+      "UPDATE actor_certs SET invalidated_at = ? WHERE fid = ? AND serial = ? AND invalidated_at IS NULL",
+    );
     // §3.2: session id comparisons are case-insensitive — the CSR in a
     // renewal may present the bound session id in a different case than the
     // originally issued certificate (PUT /idcert accepts that via
@@ -131,6 +140,16 @@ export class ActorCertStore {
    * exist concurrently. Returns the number of certificates invalidated. */
   invalidateLiveBySession(fid: string, sessionId: string): number {
     return Number(this.invalidateBySession.run(Math.floor(Date.now() / 1000), fid, sessionId).changes);
+  }
+
+  /** §9.2 early revocation (v0.11.0): invalidate exactly this certificate of
+   * this actor — supersession, expiry and revocation all land in the same
+   * `invalidated_at` column, and every proof path (key trials, §12.2.1
+   * redirect proofs, §12.5 exports) treats an invalidated cert as dead.
+   * Idempotent: an already-invalidated row is left untouched. Returns the
+   * number of rows flipped (0 = was already invalidated, still a success). */
+  invalidateBySerial(fid: string, serialHex: string): number {
+    return Number(this.invalidateOneBySerial.run(Math.floor(Date.now() / 1000), fid, serialHex).changes);
   }
 
   /** Account deletion (§12.2, v0.8.0): the actor is gone, so every issued

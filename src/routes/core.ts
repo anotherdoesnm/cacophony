@@ -93,6 +93,14 @@ export interface SensitiveGate {
  *                                         second issuance on the same HSAT is a
  *                                         sensitive action (§6.6)
  *   PUT  /idcert                        — same-key renewal (§9.1)
+ *   DELETE /idcert/:serialNumber        — §9.2 early revocation (v0.11.0):
+ *                                         CACOPHONY-DEFINED ROUTE — the spec
+ *                                         fixes the semantics (sensitive
+ *                                         action; the current session's
+ *                                         certificate exempt; the linked
+ *                                         session MUST be revoked) but no
+ *                                         route, so this path is ours and
+ *                                         flagged in conformance.md
  *   GET  /idcert/server                 — server ID-Cert as CacheableIDCert
  *   GET  /idcert/actor/:fid             — actor certificates as CacheableIDCert[]
  *   GET  /session/auth                  — key trial challenge string (§6.8, §4.6)
@@ -134,6 +142,7 @@ export function coreRoute(
           "/idcert/generate",
           "/idcert/server",
           "/idcert/actor/{fid}",
+          "/idcert/{serialNumber}",
           "/session/auth",
           "/keytrial/{fid}",
           "/device/authorize",
@@ -389,6 +398,110 @@ export function coreRoute(
       result.push(await cacheableIdCert(identity, cert));
     }
     return c.json(result);
+  });
+
+  // ——— §9.2 early revocation (v0.11.0) ——————————————————————————————
+  // DELETE /idcert/:serialNumber — Cacophony-defined route (the spec mandates
+  // the semantics but fixes no path; flagged in conformance.md). The serial is
+  // the certificate's serial in DECIMAL — the same encoding the §4.6
+  // completions and SessionRecord.idCertSerial use.
+  //
+  // Semantics, straight from §9.2:
+  //   * revoking an ID-Cert is a sensitive action (§6.6: 401 challenge →
+  //     X-P2-Sensitive-Solution → 403 on a rejected proof), EXCEPT
+  //   * the actor MAY revoke the ID-Cert that currently authenticates the
+  //     request (the current session's certificate) without the sensitive
+  //     flow — terminating one's own session is a sign-out analog,
+  //   * the server MUST revoke the session associated with the revoked
+  //     ID-Cert — synchronously, so its HSAT answers 401 from now on,
+  //   * the certificate is dead everywhere an invalidatedAt already matters:
+  //     key-trial completions (POST /session/auth), X-P2-core-keytrial proofs
+  //     (§12.2.1 redirects, §12.5 exports) all require a LIVE certificate,
+  //   * GET /idcert/actor/{fid} serves it with invalidatedAt, and the
+  //     cacheSignature covers that value (§9.6) — a foreign server that
+  //     cached the envelope keeps it only until its cacheNotValidAfter;
+  //     the next fetch sees the revocation,
+  //   * no CRL/OCSP — the spec explicitly does not require them.
+  //
+  // Local actors only (the certificates this server issued); a foreign actor
+  // revokes at their home server. The server ID-Cert is out of reach of this
+  // route (403 — rotating it is §9.3 operator key management, not an actor
+  // action). Revoking someone ELSE'S certificate is indistinguishable from an
+  // unknown serial (404 — no information leak about other actors' serials).
+  // Repeating a revocation is idempotent (204 again).
+  route.delete(`${CORE_BASE}/idcert/:serialNumber`, requireAuth(sessions, foreignSessions), async (c) => {
+    const auth = c.get("auth");
+    if (auth.origin === "foreign") {
+      return c.json(
+        { error: "ID-Certificates are revoked at the home server that issued them (spec §9.2)" },
+        403,
+      );
+    }
+    const serialParam = c.req.param("serialNumber")!.trim();
+    if (!/^[0-9]+$/.test(serialParam)) {
+      return c.json({ error: "the certificate serial must be its decimal serial number" }, 400);
+    }
+    let wanted: bigint;
+    try {
+      wanted = BigInt(serialParam);
+    } catch {
+      return c.json({ error: "the certificate serial must be its decimal serial number" }, 400);
+    }
+
+    // The server's own ID-Cert is public knowledge — answer precisely.
+    if (BigInt(`0x${identity.certSerial}`) === wanted) {
+      return c.json(
+        { error: "the server ID-Cert cannot be revoked via this route — rotate the server key instead (spec §9.3)" },
+        403,
+      );
+    }
+
+    // Only the authenticated actor's own certificates are addressable; a
+    // serial belonging to any other actor is the same 404 as an unknown one.
+    const cert = actorCerts.list(auth.fid).find((entry) => BigInt(`0x${entry.serial}`) === wanted);
+    if (!cert) {
+      return c.json({ error: "no certificate with this serial exists for your actor" }, 404);
+    }
+
+    const internal = sessions.getInternal(auth.token);
+    if (!internal) return c.json({ error: "invalid or revoked session token" }, 401);
+    // The sign-out analog: revoking the certificate that authenticates THIS
+    // request needs no sensitive proof (§9.2 exception). Exact hex compare —
+    // the session's bound serial and the registry serial are both stored hex.
+    const isCurrentSessionCert = internal.currentCertSerial === cert.serial;
+
+    if (!isCurrentSessionCert) {
+      // Any OTHER certificate of the actor: full §6.6 sensitive-action gate.
+      const solution = c.req.header("X-P2-Sensitive-Solution");
+      if (solution === undefined) {
+        const challenge = sensitive.issueChallenge(auth.fid, auth.token);
+        return c.json(
+          {
+            type: "sensitive_action_required",
+            nonce: challenge.nonce,
+            max_auth_age: challenge.max_auth_age,
+          },
+          401,
+        );
+      }
+      const verdict = await sensitive.validate(solution, auth.fid, auth.token);
+      if (!verdict.ok) {
+        return c.json({ error: `sensitive action proof rejected: ${verdict.error}` }, 403);
+      }
+    }
+
+    // The revocation itself: idempotent flip, then the synchronous revocation
+    // of every session this certificate authenticates (§9.2 MUST).
+    actorCerts.invalidateBySerial(auth.fid, cert.serial);
+    const revokedSessions = sessions.revokeByCertSerial(auth.fid, cert.serial);
+    events.publish({
+      kind: "idcert.revoked",
+      fid: auth.fid,
+      serial: cert.serial,
+      sessionId: cert.sessionId,
+      revokedSessions,
+    });
+    return c.body(null, 204);
   });
 
   // --- Key trials (spec §4.6 + §6.8) ----------------------------------------

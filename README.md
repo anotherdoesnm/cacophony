@@ -51,6 +51,7 @@ still beta.13-era). The full requirement-by-requirement audit lives in
 | Certificates | `POST /idcert` and `POST /idcert/generate` — actor ID-Cert from PKCS#10 CSR; pDN validated (uid = FID, CN = localpart, DC = domain, uniqueIdentifier = session id as **PrintableString**, §3.2); session ids 1–256 chars, no whitespace, **case-insensitive** comparisons | ✓ |
 | Certificates | One initial ID-Cert per HSAT; second issuance = sensitive action (§6.6); `X-P2-Sensitive-Solution` proofs fully validated | ✓ |
 | Certificates | Renewal `PUT /idcert` — same session id + same keying material enforced, superseded certs get `invalidatedAt` (§9.1) | ✓ |
+| Certificates | **§9.2 early revocation** `DELETE /idcert/{serialNumber}` (Cacophony-defined route — the spec fixes no path): sensitive action (§6.6) with the current-session exemption (sign-out analog); the linked session dies synchronously; the revoked cert fails key-trial/proof/export/redirect gates; `invalidatedAt` + `cacheSignature` (§9.6); idempotent, restart-proof; no CRL/OCSP | ✓ |
 | Certificates | `GET /idcert/server`, `GET /idcert/actor/{fid}` as `CacheableIDCert` with spec-exact `cacheSignature` (§9.6) and u64-as-string timestamps | ✓ |
 | Sessions | Pending session records: `sessionId`/`idCertSerial` null until first cert binds them from the CSR (§6.4.1) | ✓ |
 | Sessions | `GET /sessions`, `DELETE /session`, `DELETE /session/{sessionId}` | ✓ |
@@ -401,7 +402,11 @@ boots with it. There is no passphrase recovery mechanism — by design.
   the Content-Type is known, access_properties.p2al, certs/ PEMs, empty
   messages/crypt_certs placeholders; POST /migration/data behind the §6.6
   sensitive gate imports atomically — idempotent re-import, 409 on own RID
-  with different content, ambiguous 404 on a foreign-owned RID). Still
+  with different content, ambiguous 404 on a foreign-owned RID).
+  ~~§9.2 early revocation of ID-Certs~~ — **done in v0.11.0** (DELETE
+  /idcert/{serialNumber}, Cacophony-defined route; §6.6 sensitive gate with
+  the current-session exemption, synchronous session kill, invalidatedAt +
+  cacheSignature §9.6 detection, no CRL/OCSP). Still
   open in M3: gateway events over the event-bus seam (spec §10 opcodes; MQTT
   upstream proposal pending — see polyphony discussions), RawR previews,
   §12.3 re-signing, §12.4 batches (both blocked on a message layer — see the
@@ -426,7 +431,34 @@ boots with it. There is no passphrase recovery mechanism — by design.
 - **Profiles**: §3.4 profile IDs have no routes in any implementation yet —
   tracked as an open question, not scheduled.
 
-## Design notes / known limitations (v0.10.1)
+## Design notes / known limitations (v0.11.0)
+
+- **v0.11.0 M3 slice: §9.2 early revocation of ID-Certs.** The prose fixes
+  the complete semantics but no API route (neither the beta.16 prose nor the
+  beta.13-era OpenAPI), so `DELETE /.p2/core/v1/idcert/{serialNumber}` is a
+  **Cacophony-defined route** — explicitly documented as such in
+  conformance.md, not presented as a spec route. The serial is decimal (the
+  same encoding §4.6 completions use). Revoking any certificate other than
+  the one authenticating the request runs the full §6.6 sensitive gate
+  (401 challenge → `X-P2-Sensitive-Solution` → 403); revoking the CURRENT
+  session's own certificate is the sign-out analog — no proof needed. The
+  revocation flips `invalidated_at` (idempotent — a repeat is a clean 204),
+  synchronously revokes every session whose currently-bound certificate is
+  that serial (renewals keep the session but rebind to the new serial, so a
+  superseded cert's session survives; unbound "additional" certs kill
+  none), and the certificate immediately fails every proof path: local
+  §4.6 completions cannot be recorded over it and `X-P2-core-keytrial`
+  presentations referencing it fail both the §12.2.1 redirect and the
+  §12.5 export gates. `GET /idcert/actor/{fid}` serves `invalidatedAt` and
+  the cacheSignature covers it (§9.6 revocation detection) — a foreign
+  server holding a cached envelope keeps it only until its
+  `cacheNotValidAfter`; the next fetch sees the revocation. The server
+  ID-Cert is not addressable (403 — §9.3 rotation is operator business);
+  another actor's serial is a plain 404; foreign actors revoke at their home
+  server (403). No CRL/OCSP — the spec explicitly does not require them
+  (§9.2's own note about CRLs). 21 new smoke checks (289 total), covering
+  both halves of the gate, the synchronous session kill, the dead proof
+  paths, the cache envelope, idempotency and a restart.
 
 - **v0.10.1 bugfix round** (two fixes, both regression-tested; 4 new smoke
   checks, 268 total).
@@ -823,8 +855,9 @@ boots with it. There is no passphrase recovery mechanism — by design.
 - **Server private keys are stored unencrypted** (JWKs, 0600). Fine for a
   skeleton on your own box; fix before multi-user.
 - **Certificate serials** are random-but-safe-integer (53 bits) + counter —
-  exact JSON numbers for `SessionRecord.idCertSerial`. No revocation list
-  yet (supersession via `invalidatedAt` works).
+  exact JSON numbers for `SessionRecord.idCertSerial`. No CRL/OCSP — §9.2
+  early revocation (v0.11.0) plus `invalidatedAt`-carrying cache envelopes
+  (§9.6) are the detection mechanism, and the spec requires no more.
 - **RawR**: neither public nor private defaults to *private* (fail closed).
   `Content-Length` must match the body. RID charset is conservative
   `[A-Za-z0-9._~@:+-]`.

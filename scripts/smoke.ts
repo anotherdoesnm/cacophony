@@ -21,6 +21,12 @@
  *   (foreign target via FSAT, local target via HSAT, both orders), 307s on
  *   GET /idcert/actor/{source} toward the target, withdrawals, §4.6
  *   transparency of local completions.
+ *   v0.11.0: §9.2 early revocation (DELETE /idcert/{serial}, Cacophony-defined
+ *   route) — current-session cert revoked without the sensitive flow (sign-out
+ *   analog) while other certs demand the §6.6 proof; the linked session dies
+ *   synchronously; a revoked cert records no key trials and passes neither the
+ *   export nor the redirect gate; invalidatedAt + cacheSignature (§9.6) served
+ *   and verified; revocations survive a restart.
  *   v0.6.0: pre-seeded users.json is IMPORTED into the SQLite metadata db on
  *   first boot; the periodic device-grant sweeper drops expired grants
  *   without any further traffic.
@@ -2809,6 +2815,283 @@ async function main(): Promise<void> {
       JSON.stringify(boot?.username),
     );
 
+    // --- v0.11.0: §9.2 early revocation of ID-Certs (DELETE /idcert/{serial}) ——
+    // Cacophony-defined route: the spec fixes the semantics (sensitive action;
+    // current-session cert exempt; the linked session MUST die) but no path.
+    // Two dedicated certificates on two dedicated sessions exercise both
+    // halves, plus the negatives and the §9.6 cache envelope.
+    const revFlowA = await runFlow(base, {
+      jar,
+      state: "v11-revoke-a",
+      nonce: "v11-revoke-a-nonce",
+      clientHint: "smoke-v11-a",
+    });
+    const revAuthA = { Authorization: `Bearer ${revFlowA.tokenJson["hsat"] as string}` };
+    const revCsrA = await generateCsr("helena@cacophony.test", "sess-revoke-a");
+    const revIssueA = await fetch(`${core}/idcert`, {
+      method: "POST",
+      headers: { ...revAuthA, "Content-Type": "text/plain" },
+      body: revCsrA.csrPem,
+    });
+    const revCertA = new X509Certificate(((await revIssueA.json()) as { idCert?: string }).idCert!);
+    const revSerialA = BigInt(`0x${revCertA.serialNumber}`).toString(10);
+    // A second live session (no cert of its own yet) — the presenter for the
+    // export/redirect gate checks below.
+    const revFlowB = await runFlow(base, {
+      jar,
+      state: "v11-revoke-b",
+      nonce: "v11-revoke-b-nonce",
+      clientHint: "smoke-v11-b",
+    });
+    const revAuthB = { Authorization: `Bearer ${revFlowB.tokenJson["hsat"] as string}` };
+    check(
+      "v0.11.0 setup: fresh session issues the initial cert (sess-revoke-a)",
+      revIssueA.status === 201 && revCertA.subject.includes("sess-revoke-a"),
+      `status=${revIssueA.status}`,
+    );
+
+    // Timing-sensitive run (SMOKE_KEYTRIAL_TTL is short): record a §4.6
+    // completion over the still-live cert, revoke it via the sign-out analog
+    // (no proof, no flow in between), then prove the revoked cert moves
+    // neither the §12.5 export gate nor the §12.2.1 redirect gate.
+    const revChalA = await fetch(`${core}/session/auth`);
+    const revTrialA = ((await revChalA.json()) as { trial?: string }).trial!;
+    const revSigA = Buffer.from(
+      await crypto.subtle.sign("Ed25519", revCsrA.keys.privateKey, Buffer.from(revTrialA, "utf8")),
+    ).toString("hex");
+    const revCompletionA = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signature: revSigA, fid: "helena@cacophony.test", serialNumber: Number(revSerialA) }),
+    });
+    check(
+      "completion recorded over the certificate that is about to be revoked",
+      revCompletionA.status === 200,
+      `status=${revCompletionA.status}`,
+    );
+
+    const revDeleteA = await fetch(`${core}/idcert/${revSerialA}`, { method: "DELETE", headers: revAuthA });
+    check(
+      "§9.2: revoking the CURRENT session's cert needs no sensitive proof (204)",
+      revDeleteA.status === 204,
+      `status=${revDeleteA.status}`,
+    );
+    const revDeadA = await fetch(`${core}/sessions`, { headers: revAuthA });
+    check(
+      "revocation kills the linked session synchronously (401 on its HSAT)",
+      revDeadA.status === 401,
+      `status=${revDeadA.status}`,
+    );
+    const revExport = await fetch(`${core}/data`, {
+      headers: {
+        ...revAuthB,
+        "X-P2-core-keytrial": JSON.stringify([{ signature: revSigA, fid: "helena@cacophony.test", serialNumber: Number(revSerialA) }]),
+      },
+    });
+    const revRedirect = await fetch(`${core}/migration/redirect`, {
+      method: "POST",
+      headers: {
+        ...revAuthB,
+        "Content-Type": "text/plain",
+        "X-P2-core-keytrial": JSON.stringify([{ signature: revSigA, fid: "helena@cacophony.test", serialNumber: Number(revSerialA) }]),
+      },
+      body: migTargetFid,
+    });
+    check(
+      "a revoked cert passes neither the export gate nor the redirect gate (403)",
+      revExport.status === 403 && revRedirect.status === 403,
+      `export=${revExport.status} redirect=${revRedirect.status}`,
+    );
+
+    // A fresh trial over the revoked cert's key cannot even be RECORDED —
+    // POST /session/auth requires a live, non-invalidated certificate.
+    const revChalA2 = await fetch(`${core}/session/auth`);
+    const revTrialA2 = ((await revChalA2.json()) as { trial?: string }).trial!;
+    const revSigA2 = Buffer.from(
+      await crypto.subtle.sign("Ed25519", revCsrA.keys.privateKey, Buffer.from(revTrialA2, "utf8")),
+    ).toString("hex");
+    const revCompletionA2 = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signature: revSigA2, fid: "helena@cacophony.test", serialNumber: Number(revSerialA) }),
+    });
+    check(
+      "a key trial over the revoked cert cannot be recorded (403)",
+      revCompletionA2.status === 403,
+      `status=${revCompletionA2.status}`,
+    );
+
+    // The OTHER certificate of the actor: full §6.6 gate. Session B gets its
+    // own cert; session C (no cert) tries to revoke it.
+    const revCsrB = await generateCsr("helena@cacophony.test", "sess-revoke-b");
+    const revIssueB = await fetch(`${core}/idcert`, {
+      method: "POST",
+      headers: { ...revAuthB, "Content-Type": "text/plain" },
+      body: revCsrB.csrPem,
+    });
+    const revCertB = new X509Certificate(((await revIssueB.json()) as { idCert?: string }).idCert!);
+    const revSerialB = BigInt(`0x${revCertB.serialNumber}`).toString(10);
+    check(
+      "v0.11.0 setup: second session issues its own cert (sess-revoke-b)",
+      revIssueB.status === 201 && revCertB.subject.includes("sess-revoke-b"),
+      `status=${revIssueB.status}`,
+    );
+    const revFlowC = await runFlow(base, {
+      jar,
+      state: "v11-revoke-c",
+      nonce: "v11-revoke-c-nonce",
+      clientHint: "smoke-v11-c",
+    });
+    const revAuthC = { Authorization: `Bearer ${revFlowC.tokenJson["hsat"] as string}` };
+
+    const revNoProof = await fetch(`${core}/idcert/${revSerialB}`, { method: "DELETE", headers: revAuthC });
+    const revNoProofJson = (await revNoProof.json()) as { type?: string; nonce?: string; max_auth_age?: number };
+    check(
+      "§9.2: revoking ANOTHER cert is a sensitive action — 401 challenge with nonce + max_auth_age",
+      revNoProof.status === 401 &&
+        revNoProofJson.type === "sensitive_action_required" &&
+        typeof revNoProofJson.nonce === "string" &&
+        revNoProofJson.nonce!.length >= 32 &&
+        revNoProofJson.nonce!.length <= 64 &&
+        /^[\x21-\x7e]+$/.test(revNoProofJson.nonce!) &&
+        revNoProofJson.max_auth_age === SMOKE_MAX_AUTH_AGE,
+      JSON.stringify(revNoProofJson).slice(0, 90),
+    );
+    const revGarbage = await fetch(`${core}/idcert/${revSerialB}`, {
+      method: "DELETE",
+      headers: { ...revAuthC, "X-P2-Sensitive-Solution": "not.a.jwt" },
+    });
+    check("revocation with a garbage sensitive proof -> 403", revGarbage.status === 403, `status=${revGarbage.status}`);
+
+    const revChallenge = await fetch(`${core}/idcert/${revSerialB}`, { method: "DELETE", headers: revAuthC });
+    const revNonce = ((await revChallenge.json()) as { nonce?: string }).nonce!;
+    const revProof = await runFlow(base, {
+      jar,
+      scope: "openid",
+      nonce: revNonce,
+      state: "v11-revoke-proof",
+      prompt: "login",
+      maxAge: "0",
+    });
+    const revProofToken = revProof.idToken;
+    const revSolved = await fetch(`${core}/idcert/${revSerialB}`, {
+      method: "DELETE",
+      headers: { ...revAuthC, "X-P2-Sensitive-Solution": revProofToken },
+    });
+    check(
+      "revocation of another session's cert with a valid sensitive proof -> 204",
+      revSolved.status === 204,
+      `status=${revSolved.status}`,
+    );
+    const revDeadB = await fetch(`${core}/sessions`, { headers: revAuthB });
+    check(
+      "the revoked OTHER cert's session is dead too (401 on its HSAT)",
+      revDeadB.status === 401,
+      `status=${revDeadB.status}`,
+    );
+
+    // Idempotency: cert A was already revoked (its session died in the
+    // sign-out analog) — revoking it AGAIN, still behind the sensitive gate,
+    // is a clean 204, and the registry keeps exactly one invalidated_at.
+    const revAgainChallenge = await fetch(`${core}/idcert/${revSerialA}`, { method: "DELETE", headers: revAuthC });
+    const revAgainNonce = ((await revAgainChallenge.json()) as { nonce?: string }).nonce!;
+    const revAgainProof = await runFlow(base, {
+      jar,
+      scope: "openid",
+      nonce: revAgainNonce,
+      state: "v11-revoke-again",
+      prompt: "login",
+      maxAge: "0",
+    });
+    const revAgain = await fetch(`${core}/idcert/${revSerialA}`, {
+      method: "DELETE",
+      headers: { ...revAuthC, "X-P2-Sensitive-Solution": revAgainProof.idToken },
+    });
+    check("repeat revocation is idempotent (204 again)", revAgain.status === 204, `status=${revAgain.status}`);
+
+    // Negatives around addressing: unknown serial, the server's own serial,
+    // another actor's serial, a foreign actor's token.
+    const revUnknown = await fetch(`${core}/idcert/999999999999999999999`, { method: "DELETE", headers: revAuthC });
+    check("revoking an unknown serial -> 404", revUnknown.status === 404, `status=${revUnknown.status}`);
+    const revServerSerial = BigInt(`0x${serverCert.serialNumber}`).toString(10);
+    const revServer = await fetch(`${core}/idcert/${revServerSerial}`, { method: "DELETE", headers: revAuthC });
+    check(
+      "the server ID-Cert cannot be revoked via this route (403, not 404)",
+      revServer.status === 403,
+      `status=${revServer.status}`,
+    );
+    const malteCerts = (await (await fetch(`${core}/idcert/actor/${malteFid}`)).json()) as Array<{
+      idCertPem?: string;
+      invalidatedAt?: string;
+    }>;
+    const malteLive = malteCerts.find((entry) => entry.invalidatedAt === undefined);
+    const malteSerial = malteLive
+      ? BigInt(`0x${new X509Certificate(malteLive.idCertPem!).serialNumber}`).toString(10)
+      : "0";
+    const revForeignSerial = await fetch(`${core}/idcert/${malteSerial}`, { method: "DELETE", headers: revAuthC });
+    check(
+      "revoking ANOTHER ACTOR's certificate is a plain 404 (indistinguishable from unknown)",
+      revForeignSerial.status === 404,
+      `status=${revForeignSerial.status} serial=${malteSerial}`,
+    );
+    const revFsat = await fetch(`${core}/idcert/${revSerialA}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${migFsat2}` },
+    });
+    check(
+      "a foreign actor cannot revoke certificates here (403 — home server's job)",
+      revFsat.status === 403,
+      `status=${revFsat.status}`,
+    );
+
+    // GET /idcert/actor serves both revoked certificates with invalidatedAt,
+    // and the cacheSignature covers the value (§9.6 revocation detection).
+    const revActorCerts = (await (await fetch(`${core}/idcert/actor/helena@cacophony.test`)).json()) as Array<{
+      idCertPem?: string;
+      invalidatedAt?: string;
+      cacheNotValidBefore?: string;
+      cacheNotValidAfter?: string;
+      cacheSignature?: string;
+    }>;
+    const revEntryA = revActorCerts.find((entry) => {
+      try {
+        return BigInt(`0x${new X509Certificate(entry.idCertPem!).serialNumber}`).toString(10) === revSerialA;
+      } catch {
+        return false;
+      }
+    });
+    const revEntryB = revActorCerts.find((entry) => {
+      try {
+        return BigInt(`0x${new X509Certificate(entry.idCertPem!).serialNumber}`).toString(10) === revSerialB;
+      } catch {
+        return false;
+      }
+    });
+    const revSigOk = (entry: (typeof revActorCerts)[number] | undefined): boolean => {
+      if (!entry || entry.invalidatedAt === undefined) return false;
+      const input = cacheSigInput(entry.idCertPem!, entry.cacheNotValidBefore!, entry.cacheNotValidAfter!, entry.invalidatedAt);
+      try {
+        return verifySignature(
+          null,
+          Buffer.from(input),
+          serverCert.publicKey,
+          Buffer.from(entry.cacheSignature!, "hex"),
+        );
+      } catch {
+        return false;
+      }
+    };
+    check(
+      "GET /idcert/actor serves the revoked certs with invalidatedAt",
+      Boolean(revEntryA?.invalidatedAt) && Boolean(revEntryB?.invalidatedAt),
+      `A=${revEntryA?.invalidatedAt} B=${revEntryB?.invalidatedAt}`,
+    );
+    check(
+      "cacheSignature covers invalidatedAt for both revoked certs (§9.6 revocation detection)",
+      revSigOk(revEntryA) && revSigOk(revEntryB),
+      `A=${revSigOk(revEntryA)} B=${revSigOk(revEntryB)}`,
+    );
+
     // --- v0.7.1: registries persist across restarts; an active redirect to a
     //     dead home server answers 502 (not 500) -----------------------------
     // A FRESH helena HSAT for this block (the one used earlier in the run was
@@ -2942,6 +3225,58 @@ async function main(): Promise<void> {
       headers: persAuth,
     });
     check("post-restart redirect cleaned up (204)", persCleanup.status === 204, `status=${persCleanup.status}`);
+
+    // --- v0.11.0: revocations survive the restart (§9.2 + §9.6) ---------------
+    // The invalidated_at flips live in cacophony.db: after the restart the
+    // registry still serves both revoked certificates with invalidatedAt, the
+    // cacheSignature still covers the value, and a key trial over the revoked
+    // certificate still cannot be recorded.
+    const restartActorCerts = (await (await fetch(`${core}/idcert/actor/helena@cacophony.test`)).json()) as Array<{
+      idCertPem?: string;
+      invalidatedAt?: string;
+      cacheNotValidBefore?: string;
+      cacheNotValidAfter?: string;
+      cacheSignature?: string;
+    }>;
+    const restartEntryA = restartActorCerts.find((entry) => {
+      try {
+        return BigInt(`0x${new X509Certificate(entry.idCertPem!).serialNumber}`).toString(10) === revSerialA;
+      } catch {
+        return false;
+      }
+    });
+    const restartEntryB = restartActorCerts.find((entry) => {
+      try {
+        return BigInt(`0x${new X509Certificate(entry.idCertPem!).serialNumber}`).toString(10) === revSerialB;
+      } catch {
+        return false;
+      }
+    });
+    check(
+      "revocations survive the restart: invalidatedAt still served for both certs",
+      Boolean(restartEntryA?.invalidatedAt) && Boolean(restartEntryB?.invalidatedAt),
+      `A=${restartEntryA?.invalidatedAt} B=${restartEntryB?.invalidatedAt}`,
+    );
+    check(
+      "post-restart cacheSignature still covers invalidatedAt (§9.6 detection, same server key)",
+      revSigOk(restartEntryA) && revSigOk(restartEntryB),
+      `A=${revSigOk(restartEntryA)} B=${revSigOk(restartEntryB)}`,
+    );
+    const restartChal = await fetch(`${core}/session/auth`);
+    const restartTrial = ((await restartChal.json()) as { trial?: string }).trial!;
+    const restartSig = Buffer.from(
+      await crypto.subtle.sign("Ed25519", revCsrA.keys.privateKey, Buffer.from(restartTrial, "utf8")),
+    ).toString("hex");
+    const restartCompletion = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signature: restartSig, fid: "helena@cacophony.test", serialNumber: Number(revSerialA) }),
+    });
+    check(
+      "after the restart a key trial over the revoked cert still cannot be recorded (403)",
+      restartCompletion.status === 403,
+      `status=${restartCompletion.status}`,
+    );
 
     // --- v0.6.0: upstream external IdP mode (M2) -----------------------------------
     // A tiny RS256 OP stub + the upstream instance (confidential client):

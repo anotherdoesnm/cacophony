@@ -17,6 +17,7 @@ export type CacophonyEvent =
   | { kind: "session.revoked"; fid: string; sessionId: string | null }
   | { kind: "idcert.issued"; fid: string; serial: string; sessionId: string }
   | { kind: "idcert.renewed"; fid: string; serial: string; sessionId: string }
+  | { kind: "idcert.revoked"; fid: string; serial: string; sessionId: string; revokedSessions: number }
   | { kind: "resource.created"; fid: string; rid: string; size: number }
   | { kind: "resource.modified"; fid: string; rid: string }
   | { kind: "resource.deleted"; fid: string; rid: string }
