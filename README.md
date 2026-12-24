@@ -19,7 +19,7 @@ roadmap; josata targets the same spec).
 The name: polyphony is many voices agreeing; cacophony is your own noise in
 the mix. Your home, your rules, your noise.
 
-> **Status: v0.9.0, milestone M1 done (+ seven bugfix rounds) + the M2 slices +
+> **Status: v0.9.1, milestone M1 done (+ eight bugfix rounds) + the M2 slices +
 > the first three M3 slices (§12.2.1 identity migration redirects, §12.2
 > account deletion, §12.5/§12.7 data export/import): outbound s2s federation,
 > device authorization flow, SQLite metadata, upstream external IdP mode.** Multi-account capable but still single-tenant
@@ -373,8 +373,40 @@ must not force the other. Blob storage stays content-addressed.
 - **Profiles**: §3.4 profile IDs have no routes in any implementation yet —
   tracked as an open question, not scheduled.
 
-## Design notes / known limitations (v0.9.0)
+## Design notes / known limitations (v0.9.1)
 
+- **v0.9.1 bugfix round** (external review of v0.9.0, all regression-tested;
+  the USTAR long-name bug). A USTAR header's name field holds 100 bytes, but
+  RIDs may run to `config.rawr.max_rid_chars` (default 128) — so
+  `rawr/<rid>.<ext>` could reach ~133 bytes, v0.9.0 silently truncated the
+  tar name while `access_properties.p2al` kept the full key, and a server
+  could not re-import its own export. Fixes + hardening:
+  - the tar writer emits USTAR prefix splits (prefix ≤ 155 / name ≤ 100)
+    where a '/' split exists and PAX 'x' `path` records otherwise (RID
+    charsets have no inner '/', so unsplittable names always take PAX);
+    GNU tar lists the archives verbatim. The reader accepts USTAR prefix,
+    GNU 'L' long names and PAX 'x'/'g' headers — archives made by the
+    system tar (gnu/pax/ustar formats) import too;
+  - the import conflict check hashes the candidate content WITHOUT writing
+    the blob: a 409 DUPLICATE_RID leaves no orphan file, and a ROLLBACK now
+    unlinks exactly the blobs the failed import created (tracked via
+    `ensureBlobTracked` + `releaseBlobs`), leaving shared content intact;
+  - `certs/` files are validated with a real `X509Certificate` parse, not a
+    BEGIN-marker regex — lookalike PEMs are a 400;
+  - `GET /data` sets `Cache-Control: no-store, private` — a personal data
+    export must never sit in a shared cache;
+  - import ceilings in `[migration]` (`import_max_body_bytes`,
+    `import_max_files`, `import_max_unpacked_bytes`, each with a
+    `CACOPHONY_IMPORT_*` env override; defaults 256 MiB / 4096 files /
+    512 MiB): over-cap archives are 413, and `gunzipSync` runs with
+    `maxOutputLength` so a gzip bomb cannot balloon the process;
+  - import RID length follows `config.rawr.max_rid_chars` (was a hardcoded
+    128); when an exported max-length RID got `.<ext>` appended and the
+    file name exceeds the cap, the import strips that one known extension
+    back off — the exact inverse of the export-side append — so a
+    max-length RID with a known Content-Type roundtrips. Names within the
+    cap keep their extension as the RID (the file name IS the resource ID,
+    §12.7's example). 10 new smoke checks (256 total).
 - **v0.9.0 M3 slice: data export/import (spec §12.5 + §12.7).** Export:
   `GET /.p2/core/v1/data` (route per the audited OpenAPI beta.13; the current
   typespec composes both routes under `/migration/data` — prose defers to the
@@ -389,7 +421,8 @@ must not force the other. Blob storage stays content-addressed.
   ID-Certs), `crypt_certs.p2epk` = `[]` (no encrypted key material). The
   served file name IS the resource identifier on the target server — §12.7's
   own example URI includes the `.jxl` extension, so import never strips
-  extensions. Import: `POST /.p2/core/v1/migration/data` — a §6.6 sensitive
+  extensions (v0.9.1 nuance: a known trailing extension is stripped back off
+  only when the file name exceeds the RID length cap). Import: `POST /.p2/core/v1/migration/data` — a §6.6 sensitive
   action (401 challenge → proof → 403), all-or-nothing (validated, conflicts
   and quota resolved BEFORE any write; rows in one transaction; blobs are
   written before it and an orphan on rollback is harmless because they are

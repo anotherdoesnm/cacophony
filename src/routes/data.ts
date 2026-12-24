@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import { Hono } from "hono";
+import { createHash } from "node:crypto";
 import type { CacophonyConfig } from "../config.js";
 import type { SessionStore } from "../sessions/store.js";
 import type { ForeignSessionStore } from "../sessions/foreign.js";
@@ -17,6 +18,7 @@ import {
   buildExportArchive,
   parseImportArchive,
   P2ImportError,
+  stripKnownExtension,
   type ImportedResource,
 } from "../migration/p2export.js";
 
@@ -56,6 +58,13 @@ interface PresentedTrial {
  * Re-importing the same archive is idempotent: RIDs the importer already owns
  * with identical content are skipped; a same-RID with different content is a
  * 409; a RID owned by another actor is the ambiguous 404 of §7.3.1.
+ *
+ * v0.9.1 hardening: the conflict comparison hashes the candidate content
+ * WITHOUT writing the blob first (a 409 must not leave an orphan file), a
+ * rolled-back transaction unlinks the blobs this import created, RID length
+ * follows config.rawr.max_rid_chars, the archive is bounded by
+ * config.migration.* (body bytes, file count, unpacked bytes) and the export
+ * response is no-store.
  */
 export function dataRoute(options: {
   config: CacophonyConfig;
@@ -147,6 +156,8 @@ export function dataRoute(options: {
     return c.body(new Uint8Array(archive.body), 200, {
       "Content-Type": "application/gzip",
       "Content-Disposition": `attachment; filename="${archive.fileName}"`,
+      // v0.9.1: a personal data export must never sit in a shared cache.
+      "Cache-Control": "no-store, private",
     });
   });
 
@@ -178,14 +189,24 @@ export function dataRoute(options: {
       return c.json({ error: `sensitive action proof rejected: ${verdict.error}` }, 403);
     }
 
-    // Parse + validate the archive BEFORE any write.
+    // Parse + validate the archive BEFORE any write. The import ceilings of
+    // config.migration bound the gzip bomb surface (v0.9.1).
     const body = Buffer.from(await c.req.arrayBuffer());
+    if (body.length > options.config.migration.import_max_body_bytes) {
+      return c.json(
+        { error: "the P2Export body exceeds the import size limit", reason: "TOO_LARGE" },
+        413,
+      );
+    }
     let parsed;
     try {
-      parsed = parseImportArchive(body);
+      parsed = parseImportArchive(body, {
+        maxFiles: options.config.migration.import_max_files,
+        maxUnpackedBytes: options.config.migration.import_max_unpacked_bytes,
+      });
     } catch (error) {
       if (error instanceof P2ImportError) {
-        return c.json({ error: error.message }, error.status as 400);
+        return c.json({ error: error.message }, error.status as 400 | 413);
       }
       throw error;
     }
@@ -195,8 +216,20 @@ export function dataRoute(options: {
     const toInsert: ImportedResource[] = [];
     let quotaNeeded = 0;
     for (const resource of parsed.resources) {
-      // RID charset: same conservative set the upload route enforces.
-      if (resource.rid.length > 128 || !/^[A-Za-z0-9._~@:+-]+$/.test(resource.rid)) {
+      // RID length follows config.rawr.max_rid_chars (default 128, v0.9.1);
+      // the charset stays the conservative set the upload route enforces.
+      if (resource.rid.length > options.config.rawr.max_rid_chars) {
+        // A max-length RID exported with a known Content-Type got ".<ext>"
+        // appended, pushing the file name past the cap; stripping it back is
+        // the exact inverse and makes the export -> import roundtrip work
+        // (v0.9.1). Names within the cap keep their extension as the RID —
+        // the file name IS the resource ID (§12.7's example).
+        const stripped = stripKnownExtension(resource.rid);
+        if (stripped !== null && stripped.length <= options.config.rawr.max_rid_chars) {
+          resource.rid = stripped;
+        }
+      }
+      if (resource.rid.length > options.config.rawr.max_rid_chars || !/^[A-Za-z0-9._~@:+-]+$/.test(resource.rid)) {
         return c.json({ error: `rawr file name "${resource.rid}" is not a valid resource ID` }, 400);
       }
       const existing = options.rawr.peekResource(resource.rid);
@@ -205,7 +238,9 @@ export function dataRoute(options: {
           // Ambiguous on purpose (§7.3.1): never reveal who owns the RID.
           return c.json({ error: "RESOURCE_NOT_FOUND_OR_FORBIDDEN" }, 404);
         }
-        const sha = options.rawr.ensureBlob(resource.bytes);
+        // Hash-only comparison (v0.9.1): the 409 path must not have written
+        // the blob file — a rejected import leaves no orphan behind.
+        const sha = createHash("sha256").update(resource.bytes).digest("hex");
         if (sha === existing.sha256) {
           skipped.push(resource.rid); // idempotent re-import: row already exact
           continue;
@@ -226,9 +261,14 @@ export function dataRoute(options: {
       );
     }
 
-    // Blobs first (orphan-safe, content-addressed), then rows in ONE
-    // transaction — a failure anywhere leaves no partial import.
-    for (const resource of toInsert) options.rawr.ensureBlob(resource.bytes);
+    // Blobs first (content-addressed), then rows in ONE transaction — a
+    // failure anywhere leaves no partial import. The blobs THIS import created
+    // are tracked so a ROLLBACK can unlink its own orphans (v0.9.1).
+    const createdBlobs: string[] = [];
+    for (const resource of toInsert) {
+      const { sha256, created } = options.rawr.ensureBlobTracked(resource.bytes);
+      if (created) createdBlobs.push(sha256);
+    }
     options.store.db.exec("BEGIN");
     try {
       for (const resource of toInsert) {
@@ -245,6 +285,9 @@ export function dataRoute(options: {
       options.store.db.exec("COMMIT");
     } catch (error) {
       options.store.db.exec("ROLLBACK");
+      // Unlink the blobs this import created IF the rollback left nothing
+      // referencing them (content shared with a pre-existing row survives).
+      options.rawr.releaseBlobs(createdBlobs);
       throw error;
     }
 

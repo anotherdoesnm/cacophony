@@ -329,15 +329,21 @@ export class RawrStore {
    * and return its sha256. Written BEFORE the import transaction — an orphan
    * blob on rollback is harmless because nothing references it. */
   ensureBlob(body: Uint8Array): string {
+    return this.ensureBlobTracked(body).sha256;
+  }
+
+  /** §12.7 import (v0.9.1): like ensureBlob, but reports whether THIS call
+   * created the blob file — a rolled-back import unlinks its own orphans via
+   * releaseBlobs(), so a failed import leaves no stray files behind. */
+  ensureBlobTracked(body: Uint8Array): { sha256: string; created: boolean } {
     const sha256 = createHash("sha256").update(body).digest("hex");
     const blobPath = join(this.blobsDir, sha256);
-    if (!existsSync(blobPath)) {
-      const tmp = `${blobPath}.tmp-${process.pid}-${Date.now()}`;
-      writeFileSync(tmp, body, { mode: 0o600 });
-      renameSync(tmp, blobPath);
-      chmodSync(blobPath, 0o600);
-    }
-    return sha256;
+    if (existsSync(blobPath)) return { sha256, created: false };
+    const tmp = `${blobPath}.tmp-${process.pid}-${Date.now()}`;
+    writeFileSync(tmp, body, { mode: 0o600 });
+    renameSync(tmp, blobPath);
+    chmodSync(blobPath, 0o600);
+    return { sha256, created: true };
   }
 
   /** §12.7 import: insert the resource row (no quota check, no event — the

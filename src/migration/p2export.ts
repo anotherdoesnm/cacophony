@@ -4,6 +4,7 @@
 
 import { gzipSync, gunzipSync } from "node:zlib";
 import { randomInt } from "node:crypto";
+import { X509Certificate } from "node:crypto";
 
 /**
  * polyproto export/import archive (spec §12.5 + §12.7, v0.9.0).
@@ -89,7 +90,22 @@ export function contentTypeForFileName(fileName: string): string | undefined {
   return TYPE_BY_EXTENSION[match[1]!.toLowerCase()];
 }
 
-// ——— tar (USTAR) ————————————————————————————————————————————————
+/** v0.9.1: strip ONE known trailing extension (".jxl" etc) from an imported
+ * file name — the exact inverse of the export-side append. Returns null when
+ * the name ends in no known extension. Used ONLY when the full file name
+ * exceeds the RID length cap (otherwise the file name IS the RID, per the
+ * §12.7 example): a max-length RID with a known Content-Type must roundtrip. */
+export function stripKnownExtension(fileName: string): string | null {
+  for (const ext of knownExtensions()) {
+    if (fileName.toLowerCase().endsWith(`.${ext}`)) {
+      const stripped = fileName.slice(0, -(ext.length + 1));
+      return stripped === "" ? null : stripped;
+    }
+  }
+  return null;
+}
+
+// ——— tar (USTAR + long names) ———————————————————————————————————
 
 interface TarEntry {
   name: string;
@@ -101,35 +117,98 @@ function octal(value: number, length: number): string {
   return value.toString(8).padStart(length - 1, "0");
 }
 
-function tarHeader(entry: TarEntry): Buffer {
+/** v0.9.1: a USTAR header's name field holds at most 100 bytes; RIDs may run
+ * to config.rawr.max_rid_chars (default 128), so `rawr/<rid>.<ext>` can
+ * reach ~133 bytes. Two escape hatches exist in the tar family:
+ *  - USTAR prefix: split the path at a '/' into prefix (≤155) + name (≤100);
+ *  - PAX extended header ('x' typeflag) carrying a `path` record, which
+ *    every tar since ~1999 understands — used when no '/' split can carry
+ *    the name (RID charsets have no inner '/').
+ * We write prefix-split USTAR when possible and PAX otherwise; the reader
+ * accepts BOTH plus GNU long-name ('L') headers, so archives made by the
+ * system tar (gnu/pax/ustar formats) import cleanly. */
+
+/** Longest usable '/' split for the USTAR prefix field, or null when the
+ * tail after every split still exceeds 100 bytes (PAX needed). */
+function ustarSplit(name: string): { prefix: string; name: string } | null {
+  for (let i = name.length - 1; i > 0; i--) {
+    if (name[i] !== "/") continue;
+    const prefix = name.slice(0, i);
+    const rest = name.slice(i + 1);
+    if (rest === "") continue;
+    if (Buffer.byteLength(prefix) > 155 || Buffer.byteLength(rest) > 100) continue;
+    // First hit scanning from the end = longest valid prefix + shortest tail.
+    return { prefix, name: rest };
+  }
+  return null;
+}
+
+/** One PAX record: "<len> <key>=<value>\n" where <len> counts every byte of
+ * the record including the digits, the space and the newline. */
+function paxRecord(key: string, value: string): string {
+  const body = `${key}=${value}\n`;
+  let len = body.length + 2;
+  for (;;) {
+    // <len> counts the digits, the space, and every byte of the body.
+    const total = String(len).length + 1 + body.length;
+    if (total === len) return `${len} ${body}`;
+    len = total;
+  }
+}
+
+type TarType = "file" | "dir" | "pax";
+
+function tarHeader(name: string, size: number, type: TarType, prefix?: string): Buffer {
   const header = Buffer.alloc(512, 0);
-  const isDir = entry.data === undefined;
-  header.write(entry.name.slice(0, 99), 0, 100, "utf8");
-  header.write(octal(isDir ? 0o755 : 0o644, 8), 100, 8, "utf8"); // mode
+  header.write(name.slice(0, 100), 0, 100, "utf8"); // NUL padded by the zeroed buffer
+  header.write(octal(type === "dir" ? 0o755 : 0o644, 8), 100, 8, "utf8"); // mode
   header.write(octal(0, 8), 108, 8, "utf8"); // uid
   header.write(octal(0, 8), 116, 8, "utf8"); // gid
-  header.write(octal(entry.data?.length ?? 0, 12), 124, 12, "utf8"); // size
+  header.write(octal(size, 12), 124, 12, "utf8"); // size
   header.write(octal(Math.floor(Date.now() / 1000), 12), 136, 12, "utf8"); // mtime
   header.write("        ", 148, 8, "utf8"); // checksum placeholder: spaces
-  header.writeUInt8(isDir ? 0x35 : 0x30, 156); // typeflag: '5' dir, '0' file
+  header.writeUInt8(type === "dir" ? 0x35 : type === "pax" ? 0x78 : 0x30, 156); // typeflag
   header.write("ustar", 257, 6, "utf8"); // magic + version
   header.write("00", 263, 2, "utf8");
+  if (prefix !== undefined && prefix !== "") header.write(prefix.slice(0, 155), 345, 155, "utf8");
   let sum = 0;
   for (const byte of header) sum += byte;
   header.write(`${octal(sum, 7)}\0`, 148, 8, "utf8"); // checksum, NUL-terminated
   return header;
 }
 
-/** Build a USTAR tarball from file/dir entries (name ≤ 99 bytes each). */
+const PAX_HEADER_NAME = "pax-header"; // name of the 'x' entries themselves
+
+function paddedData(chunks: Buffer[], data: Buffer): void {
+  chunks.push(data);
+  const padding = (512 - (data.length % 512)) % 512;
+  if (padding > 0) chunks.push(Buffer.alloc(padding, 0));
+}
+
+/** Build a USTAR/PAX tarball from file/dir entries of ANY name length. */
 export function buildTar(entries: TarEntry[]): Buffer {
   const chunks: Buffer[] = [];
   for (const entry of entries) {
-    chunks.push(tarHeader(entry));
-    if (entry.data !== undefined) {
-      chunks.push(entry.data);
-      const padding = (512 - (entry.data.length % 512)) % 512;
-      if (padding > 0) chunks.push(Buffer.alloc(padding, 0));
+    const isDir = entry.data === undefined;
+    const size = entry.data?.length ?? 0;
+    if (Buffer.byteLength(entry.name) > 100) {
+      const split = ustarSplit(entry.name);
+      if (split !== null) {
+        // USTAR prefix field carries the head of the path.
+        chunks.push(tarHeader(split.name, size, isDir ? "dir" : "file", split.prefix));
+      } else {
+        // No '/' split can carry it: a PAX 'x' header with a `path` record
+        // precedes the entry; the header's own name field is a stand-in
+        // (readers replace it with the pax path).
+        const record = paxRecord("path", entry.name);
+        chunks.push(tarHeader(PAX_HEADER_NAME, Buffer.byteLength(record), "pax"));
+        paddedData(chunks, Buffer.from(record, "utf8"));
+        chunks.push(tarHeader(entry.name.slice(0, 100), size, isDir ? "dir" : "file"));
+      }
+    } else {
+      chunks.push(tarHeader(entry.name, size, isDir ? "dir" : "file"));
     }
+    if (entry.data !== undefined) paddedData(chunks, entry.data);
   }
   chunks.push(Buffer.alloc(1024, 0)); // two zero blocks end the archive
   return Buffer.concat(chunks);
@@ -141,33 +220,80 @@ export interface ParsedTarEntry {
   data: Buffer;
 }
 
-/** Parse a USTAR tarball. Rejects GNU long-name ('L') and pax ('x') headers —
- * §12.7 archives are small, USTAR names suffice. */
+/** Parse a PAX record payload: repeated "<len> key=value\n" records. */
+function parsePaxRecords(data: Buffer): Map<string, string> {
+  const records = new Map<string, string>();
+  let pos = 0;
+  while (pos < data.length) {
+    const space = data.indexOf(0x20, pos);
+    if (space === -1) break;
+    const len = parseInt(data.toString("ascii", pos, space), 10);
+    if (!Number.isInteger(len) || len <= space - pos + 1 || pos + len > data.length) break;
+    const record = data.toString("utf8", space + 1, pos + len);
+    pos += len;
+    const eq = record.indexOf("=");
+    if (eq === -1) continue;
+    records.set(record.slice(0, eq), record.slice(eq + 1).replace(/\n$/, ""));
+  }
+  return records;
+}
+
+/** Parse a USTAR-family tarball: plain names, the USTAR prefix field, GNU
+ * long-name ('L') entries and PAX ('x') extended headers are all accepted —
+ * v0.9.1, so archives written by the system tar (gnu/pax/ustar formats)
+ * import too. */
 export function parseTar(buf: Buffer): ParsedTarEntry[] {
   const entries: ParsedTarEntry[] = [];
   let offset = 0;
+  let pendingPath: string | null = null; // from GNU 'L' or PAX 'path'
+  let pendingSize: number | null = null; // from a PAX 'size' record
   while (offset + 512 <= buf.length) {
     const header = buf.subarray(offset, offset + 512);
     if (header.every((byte) => byte === 0)) break; // end-of-archive block
-    const name = header.toString("utf8", 0, 100).replace(/\0.*$/, "");
+    const rawName = header.toString("utf8", 0, 100).replace(/\0.*$/, "");
     const magic = header.toString("ascii", 257, 262);
-    if (magic !== "ustar") throw new Error("not a USTAR tar archive (GNU/pax layouts are rejected)");
+    if (!magic.startsWith("ustar")) throw new Error("not a USTAR tar archive (v7 layout is rejected)");
     const sizeField = header.toString("ascii", 124, 136).replace(/\0.*$/, "").trim();
     const size = parseInt(sizeField, 8);
     if (!Number.isFinite(size) || size < 0) throw new Error("malformed tar size field");
     const typeflag = String.fromCharCode(header[156]!);
+    const prefix = header.toString("utf8", 345, 500).replace(/\0.*$/, "");
     offset += 512;
     const data = Buffer.from(buf.subarray(offset, offset + size));
     if (data.length !== size) throw new Error("truncated tar entry data");
     offset += size + ((512 - (size % 512)) % 512);
-    if (typeflag === "L" || typeflag === "x" || typeflag === "K") {
-      throw new Error(`unsupported tar extension entry (typeflag ${typeflag})`);
+    if (typeflag === "L") {
+      // GNU long name: the payload IS the next entry's path.
+      pendingPath = data.toString("utf8").replace(/\0.*$/, "");
+      continue;
     }
+    if (typeflag === "K") continue; // GNU long link name — irrelevant here
+    if (typeflag === "x" || typeflag === "X") {
+      // PAX extended header: describes the NEXT entry ('path', 'size', …).
+      const records = parsePaxRecords(data);
+      if (records.has("path")) pendingPath = records.get("path")!;
+      if (records.has("size") && Number.isFinite(Number(records.get("size")))) {
+        pendingSize = Number(records.get("size"));
+      }
+      continue;
+    }
+    if (typeflag === "g") continue; // PAX global header — ignored
+    // The name of the entry that follows: long-name override > prefix+name > name.
+    const name = pendingPath ?? (prefix !== "" ? `${prefix}/${rawName}` : rawName);
+    const entrySize = pendingSize ?? size;
+    // A PAX 'size' record replaces the payload length: re-slice the data.
+    let entryData = data;
+    if (entrySize !== size) {
+      if (entrySize > data.length) throw new Error("pax size record exceeds the stored entry data");
+      entryData = Buffer.from(buf.subarray(offset - size - ((512 - (size % 512)) % 512), offset - size - ((512 - (size % 512)) % 512) + entrySize));
+    }
+    pendingPath = null;
+    pendingSize = null;
     if (name === "" || name === "." || name === "./") continue;
     entries.push({
       name,
       type: typeflag === "5" ? "dir" : typeflag === "0" || typeflag === "\0" ? "file" : "other",
-      data,
+      data: entryData,
     });
   }
   if (entries.length === 0) throw new Error("empty tar archive");
@@ -261,15 +387,29 @@ function parseAccessProperties(raw: string): ImportedResource["access"] | null {
   };
 }
 
-/** Parse + validate a §12.7 import archive. Throws P2ImportError (400/409/413
+/** v0.9.1: import ceilings — the gzip bomb / huge-archive guards. Enforced
+ * by parseImportArchive on behalf of the route (config.migration.*). */
+export interface ImportLimits {
+  /** Max FILE entries in the unpacked archive. */
+  maxFiles: number;
+  /** Max total unpacked bytes across all entries. */
+  maxUnpackedBytes: number;
+}
+
+/** Parse + validate a §12.7 import archive. Throws P2ImportError (400/413/409
  * semantics decided by the route) on any contract violation. */
-export function parseImportArchive(body: Buffer): ParsedImportArchive {
+export function parseImportArchive(body: Buffer, limits?: ImportLimits): ParsedImportArchive {
   if (body.length === 0) throw new P2ImportError("request body must be the P2Export tar.gz archive", 400);
   if (body[0] !== 0x1f || body[1] !== 0x8b) throw new P2ImportError("the P2Export body is not a gzip archive", 400);
   let tar: Buffer;
   try {
-    tar = gunzipSync(body);
-  } catch {
+    // maxOutputLength bounds the decompression BEFORE the tar is parsed —
+    // a small gzip stream cannot balloon the process (v0.9.1).
+    tar = gunzipSync(body, limits === undefined ? undefined : { maxOutputLength: limits.maxUnpackedBytes });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ERR_BUFFER_TOO_LARGE") {
+      throw new P2ImportError("the P2Export archive unpacks beyond the import size limit", 413);
+    }
     throw new P2ImportError("the P2Export body is not a valid gzip stream", 400);
   }
   let entries: ParsedTarEntry[];
@@ -278,9 +418,26 @@ export function parseImportArchive(body: Buffer): ParsedImportArchive {
   } catch (error) {
     throw new P2ImportError(`the P2Export body is not a valid tar archive: ${(error as Error).message}`, 400);
   }
+  // File count + unpacked size ceilings (the decompressed size is checked in
+  // full here even when maxOutputLength already bounded it).
+  if (limits !== undefined) {
+    const fileCount = entries.filter((e) => e.type === "file").length;
+    const totalBytes = entries.reduce((sum, e) => sum + e.data.length, 0);
+    if (fileCount > limits.maxFiles) {
+      throw new P2ImportError(`the P2Export archive contains more than ${limits.maxFiles} files`, 413);
+    }
+    if (totalBytes > limits.maxUnpackedBytes) {
+      throw new P2ImportError("the P2Export archive unpacks beyond the import size limit", 413);
+    }
+  }
 
-  const files = new Map(entries.filter((e) => e.type === "file").map((e) => [e.name, e.data] as const));
-  const file = (name: string): Buffer | undefined => files.get(name) ?? files.get(`./${name}`);
+  // System tar writes "./rawr/x"-style names — normalize once, up front.
+  const files = new Map(
+    entries
+      .filter((e) => e.type === "file")
+      .map((e) => [e.name.replace(/^\.\//, ""), e.data] as const),
+  );
+  const file = (name: string): Buffer | undefined => files.get(name);
 
   // messages.p2mb: mandatory, JSON array. We have no message layer — only an
   // EMPTY batch list can be imported (§12.5: messages migrate via re-signing).
@@ -326,8 +483,12 @@ export function parseImportArchive(body: Buffer): ParsedImportArchive {
     certsPem.push(data.toString("utf8"));
   }
   for (const pem of certsPem) {
-    if (!/-----BEGIN CERTIFICATE-----/.test(pem)) {
-      throw new P2ImportError("certs/ contains a file that is not a PEM certificate", 400);
+    // v0.9.1: a real X.509 parse, not a BEGIN-marker regex — a file that
+    // merely LOOKS like a PEM must not pass validation.
+    try {
+      new X509Certificate(pem);
+    } catch {
+      throw new P2ImportError("certs/ contains a file that is not a valid PEM certificate", 400);
     }
   }
 

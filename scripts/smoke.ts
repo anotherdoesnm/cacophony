@@ -56,12 +56,14 @@ import * as x509 from "@peculiar/x509";
 import { X509Certificate, createPublicKey, createHash, randomBytes, verify as verifySignature, generateKeyPairSync, createSign } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { gzipSync, gunzipSync } from "node:zlib";
-import { buildTar, parseTar } from "../src/migration/p2export.js";
+import { buildTar, parseTar, buildExportArchive, parseImportArchive } from "../src/migration/p2export.js";
 import { hashPassword } from "../src/auth/accounts.js";
 import { WebSessionStore } from "../src/auth/websessions.js";
 import { DeviceGrantStore } from "../src/routes/device.js";
 import { Store } from "../src/storage/db.js";
 import { FederationClient, S2sError } from "../src/s2s/federation.js";
+import { RawrStore } from "../src/rawr/store.js";
+import { EventBus } from "../src/events/bus.js";
 
 const OID_UID = "0.9.2342.19200300.100.1.1";
 const OID_CN = "2.5.4.3";
@@ -3746,6 +3748,11 @@ async function main(): Promise<void> {
         exportBody[0] === 0x1f && exportBody[1] === 0x8b,
       `completion=${expCompletion.status} status=${exportResp.status} type=${exportResp.headers.get("content-type")} disp=${expDisposition.slice(0, 80)}`,
     );
+    check(
+      "GET /data sets Cache-Control: no-store, private (v0.9.1 — a personal export must not sit in caches)",
+      (exportResp.headers.get("cache-control") ?? "") === "no-store, private",
+      `cache-control=${exportResp.headers.get("cache-control")}`,
+    );
 
     // Archive contents: messages/crypt_certs placeholders, byte-exact rawr
     // files (the extensionless RID got .jxl appended), the p2al mapping and
@@ -3811,6 +3818,11 @@ async function main(): Promise<void> {
         CACOPHONY_DEV_LOGIN: "1",
         CACOPHONY_ADMIN_USERNAME: "bootstrapadmin",
         CACOPHONY_ADMIN_PASSWORD: "bootstrap-pass-123",
+        // v0.9.1: deliberately tight import ceilings on this instance so the
+        // 413 guards are exercised with small test archives.
+        CACOPHONY_IMPORT_MAX_BODY_BYTES: "16384",
+        CACOPHONY_IMPORT_MAX_FILES: "32",
+        CACOPHONY_IMPORT_MAX_UNPACKED_BYTES: String(128 * 1024),
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -4062,6 +4074,210 @@ async function main(): Promise<void> {
       badNotGzip.status === 400 && badNotTar.status === 400 && badMessages.status === 400,
       `notGzip=${badNotGzip.status} notTar=${badNotTar.status} messages=${badMessages.status}`,
     );
+    // --- v0.9.1: tar long names, orphan-free 409s, real cert checks, ceilings --
+    // Regression for the reported bug: USTAR's 100-byte name field truncated
+    // `rawr/<rid>.<ext>` while access_properties.p2al kept the FULL key, so a
+    // 100+-char RID could not be re-imported (its own export rejected it).
+    // buildTar now emits USTAR prefix splits or PAX 'x' path records; parseTar
+    // additionally reads GNU 'L' and PAX headers — system-tar archives import.
+    const craftImport = (rawrFiles: Array<{ name: string; data: Buffer }>): Buffer => {
+      const accessEntries = rawrFiles.map((f) => ({ [f.name]: { private: false, public: true } }));
+      return gzipSync(buildTar([
+        { name: "messages.p2mb", data: Buffer.from("[]", "utf8") },
+        ...rawrFiles.map((f) => ({ name: `rawr/${f.name}`, data: f.data })),
+        { name: "rawr/access_properties.p2al", data: Buffer.from(JSON.stringify(accessEntries), "utf8") },
+      ]));
+    };
+
+    // Unit: max-length RID + appended extension -> 132-byte tar name, roundtrip.
+    const longRid128 = "x".repeat(128);
+    const longRidBody = randomBytes(48);
+    const unitExport = buildExportArchive({
+      fid: "helena@cacophony.test",
+      resources: [{ rid: longRid128, bytes: longRidBody, access: { private: true, public: false }, contentType: "image/jxl" }],
+      certsPem: [],
+    });
+    let unitRoundtripOk = false;
+    let unitRoundtripDetail = "not reached";
+    try {
+      const unitParsed = parseImportArchive(unitExport.body);
+      const unitResource = unitParsed.resources.find((r) => r.rid === `${longRid128}.jxl`);
+      unitRoundtripOk = unitResource !== undefined && Buffer.compare(unitResource.bytes, longRidBody) === 0;
+      unitRoundtripDetail = `ridLengths=${unitParsed.resources.map((r) => r.rid.length).join(",")}`;
+    } catch (error) {
+      unitRoundtripDetail = String((error as Error).message);
+    }
+    check(
+      "v0.9.1 unit: 128-char RID + .jxl (132-byte tar name) roundtrips export -> import parse",
+      unitRoundtripOk,
+      unitRoundtripDetail,
+    );
+
+    // End-to-end: helena uploads the max-length RID, re-exports (fresh key
+    // trial — the earlier one was aged out for the expiry test), the archive
+    // carries the full 132-byte name, GNU tar lists it, and home-a imports it.
+    const longRidUpload = await fetch(`${core}/resource/${longRid128}?resourceAccessProperties=${accessPublic}`, {
+      method: "POST",
+      headers: { ...persAuth, "Content-Type": "image/jxl" },
+      body: new Uint8Array(longRidBody),
+    });
+    const expChal2 = await fetch(`${core}/session/auth`);
+    const expTrial2Json = (await expChal2.json()) as { trial?: string };
+    const expSig2 = Buffer.from(
+      await crypto.subtle.sign("Ed25519", keys.privateKey, Buffer.from(expTrial2Json.trial!, "utf8")),
+    ).toString("hex");
+    const expCompletion2 = await fetch(`${core}/session/auth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ signature: expSig2, fid: migHelenaFid, serialNumber: migSerialCurrent }),
+    });
+    const expHeader2 = JSON.stringify([{ signature: expSig2, fid: migHelenaFid, serialNumber: migSerialCurrent }]);
+    const export2Resp = await fetch(`${core}/data`, { headers: { ...persAuth, "X-P2-core-keytrial": expHeader2 } });
+    const export2Body = Buffer.from(await export2Resp.arrayBuffer());
+    const export2Files = new Map(
+      parseTar(gunzipSync(export2Body)).filter((e) => e.type === "file").map((e) => [e.name, e.data] as const),
+    );
+    const longRidName = `rawr/${longRid128}.jxl`;
+    const tarTmpDir = mkdtempSync(join(tmpdir(), "cacophony-smoke-tar-"));
+    const tarTmpGz = join(tarTmpDir, "export.tar.gz");
+    writeFileSync(tarTmpGz, export2Body);
+    const tarList = spawnSync("tar", ["-tzf", tarTmpGz], { encoding: "utf8" });
+    check(
+      "v0.9.1: 128-char RID exported with the FULL 132-byte tar name (byte-identical, GNU tar lists it, p2al key matches)",
+      longRidUpload.status === 204 &&
+        expCompletion2.status === 200 &&
+        export2Resp.status === 200 &&
+        Buffer.compare(export2Files.get(longRidName) ?? Buffer.alloc(0), longRidBody) === 0 &&
+        tarList.status === 0 &&
+        tarList.stdout.includes(longRidName) &&
+        JSON.parse((export2Files.get("rawr/access_properties.p2al") ?? Buffer.from("[]")).toString("utf8")).some(
+          (entry: Record<string, unknown>) => Object.keys(entry)[0] === `${longRid128}.jxl`,
+        ),
+      `upload=${longRidUpload.status} completion=${expCompletion2.status} export=${export2Resp.status} tar=${tarList.status} nameInTar=${tarList.stdout.includes(longRidName)}`,
+    );
+
+    // Import the re-export with the long RID into home-a: 202 + byte fidelity.
+    // The import recovers the RID by stripping the appended ".jxl" (only then
+    // does the 132-char file name fit the 128-char cap), and re-downloads as
+    // the extensionless RID with Content-Type image/jxl (v0.9.1).
+    const longRidImport = await fetch(`${devCore}/migration/data`, {
+      method: "POST",
+      headers: { ...adminAuth, "Content-Type": "application/gzip", ...(await freshImportProof()) },
+      body: new Uint8Array(export2Body),
+    });
+    const longRidRead = await fetch(`${devCore}/resource/${longRid128}`, { headers: adminAuth });
+    check(
+      "v0.9.1: instance A -> instance B roundtrip for the 128-char RID (202; extension recovered, byte-identical re-download)",
+      longRidImport.status === 202 &&
+        longRidRead.status === 200 &&
+        (longRidRead.headers.get("content-type") ?? "") === "image/jxl" &&
+        Buffer.compare(Buffer.from(await longRidRead.arrayBuffer()), longRidBody) === 0,
+      `import=${longRidImport.status} read=${longRidRead.status} type=${longRidRead.headers.get("content-type")}`,
+    );
+
+    // An archive made by the SYSTEM tar (PAX format, 115-char RID): import OK.
+    const sysRid = "z".repeat(115);
+    const sysDir = join(tarTmpDir, "src");
+    mkdirSync(join(sysDir, "rawr"), { recursive: true });
+    writeFileSync(join(sysDir, "messages.p2mb"), "[]");
+    writeFileSync(join(sysDir, "rawr", `${sysRid}.txt`), "system tar made this");
+    writeFileSync(join(sysDir, "rawr", "access_properties.p2al"), JSON.stringify([{ [`${sysRid}.txt`]: { private: false, public: true } }]));
+    writeFileSync(join(sysDir, "crypt_certs.p2epk"), "[]");
+    const sysArchivePath = join(tarTmpDir, "sys.tar.gz");
+    const sysTar = spawnSync("tar", ["--format", "pax", "-czf", sysArchivePath, "-C", sysDir, "."], { encoding: "utf8" });
+    const sysImport = await fetch(`${devCore}/migration/data`, {
+      method: "POST",
+      headers: { ...adminAuth, "Content-Type": "application/gzip", ...(await freshImportProof()) },
+      body: readFileSync(sysArchivePath),
+    });
+    const sysRead = await fetch(`${devCore}/resource/${sysRid}.txt`);
+    check(
+      "v0.9.1: an archive created by the system tar (PAX, 115-char RID) imports; GNU long-name archives too",
+      sysTar.status === 0 && sysImport.status === 202 && (await sysRead.text()) === "system tar made this",
+      `tar=${sysTar.status} import=${sysImport.status} read=${sysRead.status}`,
+    );
+
+    // The 409 path must leave NO orphan blob: the conflicting content never
+    // reached the blobs dir (hash-only comparison since v0.9.1).
+    const clashOrphanSha = createHash("sha256").update("clashing content v9").digest("hex");
+    check(
+      "v0.9.1: a 409 DUPLICATE_RID import writes no orphan blob file (hash-only conflict check)",
+      !existsSync(join(dataDir2, "blobs", clashOrphanSha)),
+      `orphanBlob=${existsSync(join(dataDir2, "blobs", clashOrphanSha))}`,
+    );
+
+    // certs/: a file that LOOKS like a PEM (BEGIN marker) but is not a
+    // certificate is rejected by the real X.509 parse (v0.9.1).
+    const badCertImport = await fetch(`${devCore}/migration/data`, {
+      method: "POST",
+      headers: { ...adminAuth, "Content-Type": "application/gzip", ...(await freshImportProof()) },
+      body: new Uint8Array(gzipSync(buildTar([
+        { name: "messages.p2mb", data: Buffer.from("[]", "utf8") },
+        { name: "certs/forged.pem", data: Buffer.from("-----BEGIN CERTIFICATE-----\nZm9yZ2VkIG5vdCBhIGNlcnQ=\n-----END CERTIFICATE-----\n", "utf8") },
+      ]))),
+    });
+    check(
+      "v0.9.1: certs/ validated by a real X509Certificate parse — lookalike PEM -> 400",
+      badCertImport.status === 400,
+      `status=${badCertImport.status}`,
+    );
+
+    // RID length follows config.rawr.max_rid_chars (128): 129 chars -> 400.
+    const ridTooLongImport = await fetch(`${devCore}/migration/data`, {
+      method: "POST",
+      headers: { ...adminAuth, "Content-Type": "application/gzip", ...(await freshImportProof()) },
+      body: new Uint8Array(craftImport([{ name: `${"q".repeat(129)}.txt`, data: Buffer.from("too long", "utf8") }])),
+    });
+    check(
+      "v0.9.1: imported RID over config.rawr.max_rid_chars (129 > 128) -> 400",
+      ridTooLongImport.status === 400,
+      `status=${ridTooLongImport.status}`,
+    );
+
+    // Import ceilings (config.migration.* on this instance: 16 KiB body,
+    // 32 files, 128 KiB unpacked): each violation answers 413.
+    const manyFiles: Array<{ name: string; data: Buffer }> = Array.from({ length: 34 }, (_, i) => ({
+      name: `bulk-${String(i).padStart(3, "0")}.txt`,
+      data: Buffer.from(`bulk file ${i}`, "utf8"),
+    }));
+    const filesLimitImport = await fetch(`${devCore}/migration/data`, {
+      method: "POST",
+      headers: { ...adminAuth, "Content-Type": "application/gzip", ...(await freshImportProof()) },
+      body: new Uint8Array(craftImport(manyFiles)),
+    });
+    const unpackedLimitImport = await fetch(`${devCore}/migration/data`, {
+      method: "POST",
+      headers: { ...adminAuth, "Content-Type": "application/gzip", ...(await freshImportProof()) },
+      body: new Uint8Array(craftImport([{ name: "huge.bin", data: randomBytes(150 * 1024) }])),
+    });
+    const bodyLimitImport = await fetch(`${devCore}/migration/data`, {
+      method: "POST",
+      headers: { ...adminAuth, "Content-Type": "application/gzip", ...(await freshImportProof()) },
+      body: new Uint8Array(craftImport([{ name: "packed.bin", data: randomBytes(20 * 1024) }])),
+    });
+    check(
+      "v0.9.1: import ceilings -> 413: more files than configured, unpacked bytes over cap, gzip body over cap",
+      filesLimitImport.status === 413 && unpackedLimitImport.status === 413 && bodyLimitImport.status === 413,
+      `files=${filesLimitImport.status} unpacked=${unpackedLimitImport.status} body=${bodyLimitImport.status}`,
+    );
+
+    // Store unit: blob creation tracking + orphan release (the machinery the
+    // route's ROLLBACK path relies on).
+    const unitBlobDir = mkdtempSync(join(tmpdir(), "cacophony-smoke-blob-"));
+    const unitBlobStore = new RawrStore(new Store(unitBlobDir), unitBlobDir, { quotaBytes: 1024 * 1024, maxRidChars: 128 }, new EventBus());
+    const unitBlob = Buffer.from("unit blob content v0.9.1", "utf8");
+    const blobFirst = unitBlobStore.ensureBlobTracked(unitBlob);
+    const blobAgain = unitBlobStore.ensureBlobTracked(unitBlob);
+    unitBlobStore.releaseBlobs([blobFirst.sha256]); // no rows reference it -> unlinked
+    const blobGone = !existsSync(join(unitBlobDir, "blobs", blobFirst.sha256));
+    rmSync(unitBlobDir, { recursive: true, force: true });
+    check(
+      "v0.9.1 unit: ensureBlobTracked reports creation once; releaseBlobs unlinks unreferenced blobs (rollback cleanup)",
+      blobFirst.created && !blobAgain.created && blobGone,
+      `created=${blobFirst.created} repeat=${blobAgain.created} released=${blobGone}`,
+    );
+    rmSync(tarTmpDir, { recursive: true, force: true });
+
     killTree(child2b);
 
     // --- on-disk state (v0.6.0: one SQLite db, 0600) ---------------------------------

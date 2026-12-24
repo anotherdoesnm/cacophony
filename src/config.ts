@@ -96,6 +96,14 @@ export interface CacophonyConfig {
     /** Reported as `charLimit` in RID_TOO_LONG responses (uint8). */
     max_rid_chars: number;
   };
+  migration: {
+    /** §12.7 import: cap on the gzip request body (default 256 MiB). */
+    import_max_body_bytes: number;
+    /** §12.7 import: cap on the number of FILE entries in the archive. */
+    import_max_files: number;
+    /** §12.7 import: cap on total unpacked bytes (tar bomb guard). */
+    import_max_unpacked_bytes: number;
+  };
   s2s: {
     /** Allow plain http:// for outbound federation requests (dev/test only). */
     allow_plain_http: boolean;
@@ -153,6 +161,11 @@ const DEFAULTS: CacophonyConfig = {
     enabled: true,
     quota_bytes: 1024 * 1024 * 1024,
     max_rid_chars: 128,
+  },
+  migration: {
+    import_max_body_bytes: 256 * 1024 * 1024,
+    import_max_files: 4096,
+    import_max_unpacked_bytes: 512 * 1024 * 1024,
   },
   s2s: {
     allow_plain_http: false,
@@ -283,6 +296,17 @@ export function loadConfig(configPath?: string): CacophonyConfig {
         "[config] auth.upstream_idp requires client_secret unless auth_method = \"none\" (CACOPHONY_UPSTREAM_IDP_CLIENT_SECRET)",
       );
     }
+  }
+
+  // --- [migration] (§12.7 import ceilings, v0.9.1) ---------------------------
+  if (process.env["CACOPHONY_IMPORT_MAX_BODY_BYTES"]) {
+    config.migration.import_max_body_bytes = Number(process.env["CACOPHONY_IMPORT_MAX_BODY_BYTES"]);
+  }
+  if (process.env["CACOPHONY_IMPORT_MAX_FILES"]) {
+    config.migration.import_max_files = Number(process.env["CACOPHONY_IMPORT_MAX_FILES"]);
+  }
+  if (process.env["CACOPHONY_IMPORT_MAX_UNPACKED_BYTES"]) {
+    config.migration.import_max_unpacked_bytes = Number(process.env["CACOPHONY_IMPORT_MAX_UNPACKED_BYTES"]);
   }
 
   // --- [s2s] -----------------------------------------------------------------
